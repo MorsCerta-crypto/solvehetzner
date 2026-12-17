@@ -1,0 +1,298 @@
+"Focused tests for solvehetzner read-only guards, Kanzlei PII redaction, Hetzner Cloud/DNS/S3/Costs/Privacy, ops, and local stack."
+
+import base64, io, json, os
+import httpx, pytest, respx, yaml
+from solvehetzner import ENDPOINTS, HetznerApi, ReadOnlyViolation, Redactor, assert_read_only, kanzlei_report
+from solvehetzner.cli import run_cli
+from solvehetzner.dns import ensure_wildcard
+from solvehetzner.local_stack import build_wheelhouse_index, prepare_local_stack, run_local_backup_drill, totp_code, up_local_stack
+from solvehetzner.ops import (backup_worm, decrypt_backup, deploy, publish_wheel, render_sops_config, render_stack, restore_drill)
+from solvehetzner.storage import bucket_usage, ensure_bucket, verify_bucket_worm
+
+_PRODUCT_YAML = """id: legal
+hostname: legal.ease-ai.de
+web:
+  port: 5001
+  command: [python, -m, legal_doc.app]
+workers:
+  - id: fast
+    command: [python, -m, legal_doc.worker]
+"""
+
+def test_read_only_guard_and_kanzlei_redactor():
+    assert_read_only('GET', f"{ENDPOINTS['cloud']}/servers")
+    assert_read_only('POST', 'https://loki.ease-ai.de/loki/api/v1/query_range')
+    for m in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        with pytest.raises(ReadOnlyViolation): assert_read_only(m, f"{ENDPOINTS['cloud']}/servers")
+
+    r = Redactor()
+    sample = dict(
+        msg='Mandant max@kanzlei.de IBAN DE89 3704 0044 0532 0130 00 Steuer-ID: 12 345 678 901 StNr 12/345/67890 Az. 12 C 345/26 IP 192.168.1.42 local 127.0.0.1',
+        authorization='Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc1234567890', token='secret-val')
+    out = r.scrub(sample)
+    assert 'max@kanzlei.de' not in out['msg'] and 'DE89' not in out['msg']
+    assert '12 345 678 901' not in out['msg'] and '12/345/67890' not in out['msg'] and '12 C 345/26' not in out['msg']
+    assert '192.168.1.42' not in out['msg'] and '127.0.0.1' in out['msg']
+    assert out['authorization'].startswith('[REDACTED') and out['token'] == '[REDACTED:TOKEN]' and r.count >= 6
+
+def _mock_hetzner_inventory(rs, *, db_public_port=None, loc='fsn1'):
+    app_srv = dict(id=1, name='ease-app-1', status='running', server_type=dict(name='cx32', cores=4, memory=8),
+        datacenter=dict(name=f'{loc}-dc14', location=dict(name=loc)),
+        public_net=dict(ipv4=dict(ip='203.0.113.10'), firewalls=[dict(firewall=10)]),
+        private_net=[dict(ip='10.24.0.10')], labels=dict(role='app', product='core'), volumes=[])
+    db_srv = dict(id=2, name='ease-db-1', status='running', server_type=dict(name='cx22', cores=2, memory=4),
+        datacenter=dict(name=f'{loc}-dc14', location=dict(name=loc)),
+        public_net=dict(ipv4=dict(ip='203.0.113.11'), firewalls=[dict(firewall=11)]),
+        private_net=[dict(ip='10.24.0.200')], labels=dict(role='db', product='core'), volumes=[20])
+    srvs = [app_srv, db_srv]
+    db_rules = [dict(direction='in', protocol='tcp', port=str(db_public_port), source_ips=['0.0.0.0/0'])] if db_public_port else []
+    app_fw = dict(id=10, name='app-fw', rules=[dict(direction='in', protocol='tcp', port='443', source_ips=['0.0.0.0/0'])],
+        applied_to=[dict(type='server', server=dict(id=1))])
+    db_fw = dict(id=11, name='db-fw', rules=db_rules, applied_to=[dict(type='server', server=dict(id=2))])
+    fws = [app_fw, db_fw]
+    vols = [dict(id=20, name='pg-data', size=40, location=dict(name=loc), server=2, status='available', labels=dict(product='core'))]
+    lbs = [dict(id=30, name='ease-lb', load_balancer_type=dict(name='lb11'), location=dict(name=loc),
+        public_net=dict(ipv4=dict(ip='203.0.113.1')), targets=[dict(type='server')], services=[dict(protocol='tcp')], labels=dict(product='core'))]
+    st_prices = [dict(name='cx32', prices=[dict(location='fsn1', price_monthly=dict(net='6.80'))]),
+        dict(name='cx22', prices=[dict(location='fsn1', price_monthly=dict(net='3.79'))])]
+    lb_prices = [dict(name='lb11', prices=[dict(location='fsn1', price_monthly=dict(net='5.39'))])]
+    pricing = dict(pricing=dict(server_types=st_prices, load_balancer_types=lb_prices,
+        volume=dict(price_per_gb_month=dict(net='0.044'))))
+    rs.get(f"{ENDPOINTS['cloud']}/servers").mock(return_value=httpx.Response(200, json=dict(servers=srvs, meta=dict(pagination=dict(next_page=None)))))
+    rs.get(f"{ENDPOINTS['cloud']}/networks").mock(return_value=httpx.Response(200, json=dict(networks=[dict(id=1, name='ease-net', ip_range='10.24.0.0/24', servers=[1, 2], subnets=[dict(ip_range='10.24.0.0/24')])])))
+    rs.get(f"{ENDPOINTS['cloud']}/firewalls").mock(return_value=httpx.Response(200, json=dict(firewalls=fws)))
+    rs.get(f"{ENDPOINTS['cloud']}/volumes").mock(return_value=httpx.Response(200, json=dict(volumes=vols)))
+    rs.get(f"{ENDPOINTS['cloud']}/load_balancers").mock(return_value=httpx.Response(200, json=dict(load_balancers=lbs)))
+    rs.get(f"{ENDPOINTS['cloud']}/zones").mock(return_value=httpx.Response(200, json=dict(zones=[dict(id=100, name='ease-ai.de', mode='primary', ttl=3600, record_count=5, status='ok')])))
+    rs.get(f"{ENDPOINTS['cloud']}/zones/ease-ai.de/rrsets").mock(return_value=httpx.Response(200, json=dict(rrsets=[
+        dict(name='*.local', type='A', ttl=3600, records=[dict(value='127.0.0.1')], protection=dict(change=False))])))
+    rs.get(f"{ENDPOINTS['cloud']}/pricing").mock(return_value=httpx.Response(200, json=pricing))
+
+@pytest.mark.asyncio
+async def test_privacy_costs_dns_doctor_and_cli(tmp_path):
+    with respx.mock(assert_all_called=False) as rs:
+        _mock_hetzner_inventory(rs)
+        rs.get('https://loki.ease-ai.de/loki/api/v1/query_range').mock(return_value=httpx.Response(200, json=dict(
+            data=dict(result=[dict(stream=dict(product='steuer', level='error'), values=[['1700000000000000000', 'Failed for user@example.de IBAN DE89370400440532013000']])]))))
+        rs.get('https://core.ease-ai.de/health/ready').mock(return_value=httpx.Response(200, json=dict(ok=True)))
+        async with HetznerApi(env='prod', token='read-tok', loki_url='https://loki.ease-ai.de') as api:
+            rep = await api.privacy.audit(env='prod', buckets=[
+                dict(name='ease-steuer', location='fsn1', public_blocked=True, versioning=True, object_lock=True, worm_required=True),
+                dict(name='ease-worm-nbg1', location='nbg1', public_blocked=True, versioning=True, object_lock=True, worm_required=True, backup_bucket=True)])
+            assert rep.status == 'PASS' and rep.score == 100 and rep.failures == 0
+            md_path = tmp_path / 'report.md'
+            md = kanzlei_report(rep, out=md_path)
+            assert 'Hetzner Online GmbH' in md and '§ 203 StGB' in md and md_path.exists()
+
+            est = await api.costs.monthly_estimate(period='2026-12', s3_tb=1.0)
+            assert est['period'] == '2026-12' and est['currency'] == 'EUR'
+            assert est['total_eur'] == round(6.80 + 3.79 + 1.76 + 5.39 + 6.49, 2)
+            assert len(est['items']) == 5 and all('amount' in i and 'project_id' in i for i in est['items'])
+            cg = await api.costs.cost_guard(limit_eur=60.0, period='2026-12')
+            assert cg['status'] == 'PASS'
+
+            drift_dns = await api.dns.drift('ease-ai.de', {('*.local', 'A'): ['127.0.0.1'], ('core', 'A'): ['203.0.113.1']})
+            assert {r['name']: r['status'] for r in drift_dns} == {'*.local': 'MATCH', 'core': 'MISSING'}
+
+            errs = await api.logs.errors(product='steuer')
+            assert len(errs) == 1 and 'user@example.de' not in errs[0]['message'] and 'DE89' not in errs[0]['message']
+
+            doc = await api.platform.doctor(env='prod', health_urls=['https://core.ease-ai.de/health/ready'])
+            assert doc['endpoints'][0]['ok'] is True
+            cli_out = await run_cli('zones', api=api, as_json=True)
+            assert 'ease-ai.de' in cli_out
+
+    with respx.mock(assert_all_called=False) as rs:
+        _mock_hetzner_inventory(rs, db_public_port=5432, loc='hel1')
+        async with HetznerApi(env='prod', token='read-tok') as api:
+            bad = await api.privacy.audit(env='prod', buckets=[dict(name='bad-bkt', location='us-east-1', public_blocked=False, versioning=False, worm_required=True, object_lock=False)])
+            assert bad.status == 'FAIL' and bad.failures >= 4
+            checks = {f.check for f in bad.findings}
+            assert {'de_residency', 'db_firewall', 's3_private', 's3_worm'} <= checks
+
+def test_dns_ensure_wildcard_mutating():
+    with respx.mock(assert_all_called=False) as rs:
+        rs.get(f"{ENDPOINTS['cloud']}/zones/ease-ai.de/rrsets/*.local/A").mock(return_value=httpx.Response(404))
+        create_rt = rs.post(f"{ENDPOINTS['cloud']}/zones/ease-ai.de/rrsets").mock(return_value=httpx.Response(201, json=dict(action=dict(id=42))))
+        rs.get(f"{ENDPOINTS['cloud']}/actions/42").mock(return_value=httpx.Response(200, json=dict(action=dict(id=42, status='success'))))
+        res = ensure_wildcard('ease-ai.de', '*.local', '127.0.0.1', ops_token='ops-tok')
+        assert res['action'] == 'created' and create_rt.called
+        assert json.loads(create_rt.calls[0].request.content)['records'] == [dict(value='127.0.0.1')]
+
+class _FakeS3:
+    def __init__(self): self.objs, self.meta, self.kwargs, self.buckets, self.locks, self.versioned = {}, {}, {}, set(), {}, set()
+    def list_buckets(self): return dict(Buckets=[dict(Name=b) for b in sorted(self.buckets)])
+    def create_bucket(self, Bucket, **kw):
+        self.buckets.add(Bucket)
+        if kw.get('ObjectLockEnabledForBucket'): self.locks[Bucket] = dict(ObjectLockEnabled='Enabled')
+    def put_bucket_versioning(self, Bucket, VersioningConfiguration):
+        if VersioningConfiguration.get('Status') == 'Enabled': self.versioned.add(Bucket)
+    def get_bucket_versioning(self, Bucket): return dict(Status='Enabled' if Bucket in self.versioned else 'Suspended')
+    def put_object_lock_configuration(self, Bucket, ObjectLockConfiguration): self.locks[Bucket] = ObjectLockConfiguration
+    def get_object_lock_configuration(self, Bucket):
+        if Bucket not in self.locks: raise KeyError('No lock')
+        return dict(ObjectLockConfiguration=self.locks[Bucket])
+    def list_objects_v2(self, Bucket, Prefix='', **kw):
+        return dict(Contents=[dict(Key=k, Size=len(v), ETag='md5deadbeef') for k, v in self.objs.items() if k.startswith(Prefix)], IsTruncated=False)
+    def head_object(self, Bucket, Key):
+        kw = self.kwargs.get(Key, {})
+        return dict(Metadata=self.meta.get(Key, {}), ObjectLockMode=kw.get('ObjectLockMode'), VersionId='v-1')
+    def get_object(self, Bucket, Key): return dict(Body=io.BytesIO(self.objs[Key]))
+    def put_object(self, Bucket, Key, Body, Metadata=None, **kw):
+        self.objs[Key], self.kwargs[Key] = Body, kw
+        if Metadata: self.meta[Key] = Metadata
+
+def test_storage_bucket_worm_usage_and_publish_wheel(tmp_path):
+    s3 = _FakeS3()
+    created = ensure_bucket('ease-steuer', region='fsn1', versioning=True, object_lock=True, retention_days=35, s3_client=s3)
+    assert created['created'] is True and created['object_lock'] is True and created['retention_days'] == 35
+    ver = verify_bucket_worm('ease-steuer', region='fsn1', s3_client=s3)
+    assert ver['ok'] is True and ver['retention_mode'] == 'COMPLIANCE' and ver['retention_days'] == 35
+
+    old_sha = 'b' * 64
+    s3.put_object('ease-pypi', 'simple/ease-sdk/ease_sdk-0.8.0-py3-none-any.whl', b'old1', Metadata={'sha256': old_sha})
+    (tmp_path / 'ease_sdk-0.9.0-py3-none-any.whl').write_bytes(b'PK-fake-wheel-bytes')
+    res = publish_wheel(tmp_path, 'ease-pypi', s3_client=s3)
+    idx = s3.objs['simple/ease-sdk/index.html'].decode()
+    assert res['packages'] == ['ease-sdk'] and f"#sha256={res['uploaded'][0]['sha256']}" in idx
+    assert f'ease_sdk-0.8.0-py3-none-any.whl#sha256={old_sha}' in idx
+    usage = bucket_usage('ease-pypi', s3_client=s3)
+    assert usage['objects'] >= 3 and usage['bytes'] > 0
+
+def test_ops_render_stack_deploy_and_worm_restore(tmp_path):
+    ws = tmp_path / 'ws'
+    (ws / 'legal-doc' / 'ease').mkdir(parents=True)
+    (ws / 'legal-doc' / 'ease' / 'product.yaml').write_text(_PRODUCT_YAML)
+    stack = render_stack(ws, env='dev')
+    svcs = stack['compose']['services']
+    assert svcs['legal']['image'].startswith('${EASE_IMAGE_LEGAL:-ghcr.io/morscerta-crypto/')
+    assert svcs['legal-fast']['env_file'] == ['./secrets/dev/legal-worker-fast.env']
+    assert 'uptime-kuma' in svcs and svcs['uptime-kuma']['profiles'] == ['obs', 'all']
+    assert 'grafana' in svcs and 'loki' in svcs
+    assert 'HETZNER_S3_PYPI_ORIGIN' in stack['caddyfile'] and 'on_demand_tls' not in stack['caddyfile']
+
+    (ws / 'kanzlei-website' / 'ease').mkdir(parents=True)
+    (ws / 'kanzlei-website' / 'ease' / 'product.yaml').write_text('id: kanzlei\nhostname: kanzlei.ease-ai.de\nweb:\n  port: 8000\n')
+    stack_k = render_stack(ws, env='dev')
+    assert 'on_demand_tls' in stack_k['caddyfile']
+
+    prev = 'ghcr.io/morscerta-crypto/legal@sha256:' + '0' * 64
+    digest = 'ghcr.io/morscerta-crypto/legal@sha256:' + 'a' * 64
+    calls = []
+    with pytest.raises(ValueError): deploy('legal', 'ghcr.io/morscerta-crypto/legal:latest')
+    with respx.mock(assert_all_called=False) as rs:
+        rs.get('https://legal.dev.ease-ai.de/health/ready').mock(return_value=httpx.Response(503))
+        with pytest.raises(RuntimeError):
+            deploy('legal', digest, previous_digest=prev, health_url='https://legal.dev.ease-ai.de/health/ready', runner=lambda c, e: calls.append((c, e)))
+        assert calls[1][1] == {'EASE_IMAGE_LEGAL': digest} and calls[2][1] == {'EASE_IMAGE_LEGAL': prev}
+    with respx.mock(assert_all_called=False) as rs:
+        rs.get('https://legal.dev.ease-ai.de/health/ready').mock(return_value=httpx.Response(200))
+        act = rs.post('https://core.dev.ease-ai.de/v1/deployments/activate').mock(return_value=httpx.Response(200, json=dict(ok=True)))
+        deploy('legal', digest, health_url='https://legal.dev.ease-ai.de/health/ready',
+            rsc_url='https://core.dev.ease-ai.de', service_token='svc-tok', runner=lambda c, e: calls.append((c, e)))
+        assert json.loads(act.calls[0].request.content)['revision'] == digest
+
+    key, raw_dump, s3 = os.urandom(32), b'PGDMP-mandant-geheim-payload-203-stgb' * 16, _FakeS3()
+    key_b64 = base64.urlsafe_b64encode(key).decode('ascii')
+    dry = backup_worm('ease_core', 'ease-worm-nbg1', env='prod', retention_days=35, dry_run=True)
+    assert dry['dry_run'] is True and dry['endpoint_url'] == 'https://nbg1.your-objectstorage.com' and dry['region'] == 'nbg1'
+    bkp = backup_worm('ease_core', 'ease-worm-nbg1', env='prod', key=key_b64, retention_days=35, s3_client=s3, dump_fn=lambda _: raw_dump)
+    blob = s3.objs[bkp['key']]
+    assert blob.startswith(b'EASEBKP1') and raw_dump not in blob
+    out = io.BytesIO()
+    dec = decrypt_backup(io.BytesIO(blob), out, key_b64, bkp['scope'])
+    assert out.getvalue() == raw_dump and dec['plaintext_sha256'] == bkp['plaintext_sha256']
+    restored, dropped = [], []
+    drill = restore_drill('ease_core', 'ease-worm-nbg1', env='prod', key=key_b64, s3_client=s3,
+        restore_fn=lambda db, data: restored.append((db, data)), drop_fn=dropped.append, replay_fn=lambda _: True)
+    assert drill['status'] == 'PASS' and drill['object_lock_mode'] == 'COMPLIANCE' and dropped == [restored[0][0]]
+    cfg = render_sops_config(['age1devkey'], ['age1prodkey'])
+    assert 'secrets/dev/' in cfg and 'secrets/prod/' in cfg
+
+_CORE_YAML = """id: core
+hostname: core.ease-ai.de
+lifecycle: {runtime: stopped}
+web:
+  port: 8000
+  command: [ease-core, serve]
+workers:
+  - id: platform-jobs
+    environment_file_suffix: worker
+    command: [ease-core-worker]
+database:
+  extensions: [citext, pgcrypto]
+  migration_command: [ease-core, migrate]
+  runtime_role: core_runtime
+  migration_role: core_migrator
+"""
+
+_STEUER_YAML = """id: steuer
+hostname: steuer.ease-ai.de
+lifecycle: {runtime: stopped}
+web:
+  port: 8000
+  command: [python, -m, steuerberater_platform.app]
+  environment_names: [EASE_CLAMAV_URL]
+workers:
+  - id: encrypted-documents
+    command: [python, -m, steuerberater_platform.worker]
+database:
+  extensions: [citext]
+  migration_command: [python, -m, steuerberater_platform.migrate]
+  runtime_role: steuer_runtime
+  migration_role: steuer_migrator
+  worker_role: steuer_worker
+  privacy_role: steuer_privacy
+"""
+
+def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
+    assert totp_code('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', now=59) == '287082'
+    ws = tmp_path / 'ws'
+    (ws / 'rsc' / 'ease').mkdir(parents=True)
+    (ws / 'rsc' / 'Dockerfile').write_text('FROM python:3.13-slim\n')
+    (ws / 'rsc' / 'ease' / 'product.yaml').write_text(_CORE_YAML)
+    (ws / 'steuerberater-platform' / 'ease').mkdir(parents=True)
+    (ws / 'steuerberater-platform' / 'Dockerfile').write_text('FROM python:3.13-slim\n')
+    (ws / 'steuerberater-platform' / 'ease' / 'product.yaml').write_text(_STEUER_YAML)
+    (ws / 'ease-mail-relay').mkdir()
+    (ws / 'ease-mail-relay' / 'Dockerfile').write_text('FROM python:3.13-slim\n')
+
+    sdir = tmp_path / 'state'
+    res = prepare_local_stack(ws, state_dir=sdir)
+    assert set(res['products']) == {'core', 'steuer'}
+    comp = yaml.safe_load((sdir / 'compose.yaml').read_text())
+    svcs = comp['services']
+    for name in ('postgres', 's3', 'mailpit', 'greenmail', 'zitadel', 'llm-mock', 'bootstrap-db', 'bootstrap-zitadel',
+        'bootstrap-core', 'core', 'core-migrate', 'core-monitor', 'ease-mail-relay', 'mail-relay-migrate', 'caddy',
+        'backup-runner', 'uptime-kuma', 'grafana', 'loki', 'steuer', 'steuer-migrate', 'steuer-encrypted-documents', 'clamav'):
+        assert name in svcs
+    core_env = dict(ln.split('=', 1) for ln in (sdir / 'env' / 'core.env').read_text().splitlines() if '=' in ln)
+    assert core_env['S3_REGION'] == 'fsn1' and core_env['MISTRAL_BASE_URL'] == 'http://llm-mock:8090/v1'
+    assert 'IONOS_AI_BASE_URL' not in core_env and 'IONOS_API_TOKEN' not in core_env
+    assert 'HETZNER_WORM_S3_ENDPOINT' in (sdir / 'env' / 'backup.env').read_text()
+    assert 'ZITADEL_TLS_ENABLED=false' in (sdir / 'env' / 'zitadel.env').read_text()
+    assert '/totp/verify' in (sdir / 'bootstrap' / 'bootstrap_zitadel.py').read_text()
+
+    s3 = _FakeS3()
+    drill_res = run_local_backup_drill(sdir, s3_client=s3, dump_fn=lambda _: b'PGDMP-test',
+        restore_fn=lambda db, data: None, drop_fn=lambda db: None, replay_fn=lambda _: True)
+    assert drill_res['status'] == 'PASS' and drill_res['backup']['region'] == 'nbg1'
+
+    dists = tmp_path / 'dists'
+    dists.mkdir()
+    (dists / 'ease_sdk-4.9.0-py3-none-any.whl').write_bytes(b'PK-wheel')
+    wh = build_wheelhouse_index(dists)
+    assert wh['packages'] == ['ease-sdk']
+
+    cmds, up_s3 = [], _FakeS3()
+    up = up_local_stack(ws, state_dir=sdir, product_ids={'steuer'}, build=True, dist_dir=dists, runner=cmds.append, s3_client=up_s3)
+    assert up['profiles'] == ['steuer'] and len(cmds) == 7 and 'ease-local-steuer' in up_s3.buckets
+
+    (sdir / 'env' / 'steuer.env').write_text((sdir / 'env' / 'steuer.env').read_text().replace('pending-bootstrap', 'real-oidc-val'))
+    lcfg_mut = json.loads((sdir / 'live-config.json').read_text())
+    lcfg_mut['roles']['owner'].update(totp_secret='JBSWY3DPEHPK3PXP', user_id='u-1')
+    (sdir / 'live-config.json').write_text(json.dumps(lcfg_mut))
+    prepare_local_stack(ws, state_dir=sdir)
+    s_env2 = dict(ln.split('=', 1) for ln in (sdir / 'env' / 'steuer.env').read_text().splitlines() if '=' in ln)
+    lcfg2 = json.loads((sdir / 'live-config.json').read_text())
+    assert s_env2['OIDC_CLIENT_ID'] == 'real-oidc-val' and lcfg2['roles']['owner']['totp_secret'] == 'JBSWY3DPEHPK3PXP'
