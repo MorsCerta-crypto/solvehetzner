@@ -342,12 +342,12 @@ CFG_PATH = Path('/state/live-config.json')
 CREDS_PATH = Path('/state/credentials.json')
 MANIFEST_DIR = Path('/manifests')
 
-async def register_services(store, cfg, creds):
+async def register_services(store, cfg, creds, registered):
     tokens = creds.get('service_tokens') or {}
     for mf in sorted(MANIFEST_DIR.glob('*.yaml')):
         raw = yaml.safe_load(mf.read_text()) or {}
         pid = raw.get('id')
-        if not pid or pid == 'core': continue
+        if not pid or pid == 'core' or pid not in registered: continue
         cid = ((cfg.get('products') or {}).get(pid) or {}).get('oidc_client_id', '')
         if tokens.get(pid):
             await store.register_service(f'local-{pid}-web', pid, tokens[pid], cid, ['identity', 'access', 'usage', 'email'])
@@ -372,11 +372,16 @@ async def register_services(store, cfg, creds):
 async def seed_core(cfg, creds):
     issuer = cfg['auth_url']
     async with Store(os.environ['EASE_DATABASE_URL']) as store:
+        registered = set()
         for mf in sorted(MANIFEST_DIR.glob('*.yaml')):
-            m = ProductManifest.load(mf)
+            try: m = ProductManifest.load(mf)
+            except Exception as e:
+                print(f'Skipping incompatible manifest {mf.name}: {e}', flush=True)
+                continue
             await store.register_product(m)
             await store.set_ready(m.id, True)
-        await register_services(store, cfg, creds)
+            registered.add(m.id)
+        await register_services(store, cfg, creds, registered)
         for role, info in (cfg.get('roles') or {}).items():
             sub = info.get('user_id') or f'local-{role}'
             user = await store.identity(issuer, sub, info['email'])
@@ -385,7 +390,7 @@ async def seed_core(cfg, creds):
             if role in ('owner', 'foreign_owner') and orgs:
                 org_id = orgs[0]['id']
                 for pid in cfg.get('products', {}):
-                    if pid == 'core': continue
+                    if pid == 'core' or pid not in registered: continue
                     prod = await store.product(pid)
                     plans = (prod or {}).get('manifest', {}).get('plans') or []
                     plan = next((pl for pl in plans if pl.get('modules')), plans[0] if plans else None)
