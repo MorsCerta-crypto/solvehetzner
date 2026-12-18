@@ -64,25 +64,33 @@ def verify_bucket_worm(bucket:str, *, region:str='nbg1', endpoint_url:str=None, 
     return dict(bucket=bucket, region=region, versioning=ver, object_lock=lock_enabled,
         retention_mode=mode, retention_days=days, ok=bool(ver and lock_enabled))
 
-def bucket_usage(bucket:str, *, region:str='fsn1', prefix:str='', endpoint_url:str=None, s3_client=None)->dict:
-    "Compute object count and total stored bytes/GB for a Hetzner S3 bucket."
-    s3 = s3_client or globals()['s3_client'](region, endpoint_url=endpoint_url)
-    count, total_bytes, token = 0, 0, None
+def _list_objects(s3, bucket:str, prefix:str)->list[dict]:
+    objs, token = [], None
     while True:
         kw = dict(Bucket=bucket, Prefix=prefix)
         if token: kw['ContinuationToken'] = token
         resp = s3.list_objects_v2(**kw) or {}
-        for obj in resp.get('Contents') or []:
-            count += 1
-            total_bytes += int(obj.get('Size', 0) or 0)
-        if not resp.get('IsTruncated'): break
+        objs.extend(resp.get('Contents') or [])
+        if not resp.get('IsTruncated'): return objs
         token = resp.get('NextContinuationToken')
-    return dict(bucket=bucket, region=region, prefix=prefix, objects=count, bytes=total_bytes, gb=round(total_bytes / (1024 ** 3), 4))
+
+def bucket_usage(bucket:str, *, region:str='fsn1', prefix:str='', endpoint_url:str=None, s3_client=None)->dict:
+    "Compute object count and total stored bytes/GB for a Hetzner S3 bucket."
+    s3 = s3_client or globals()['s3_client'](region, endpoint_url=endpoint_url)
+    objs = _list_objects(s3, bucket, prefix)
+    total_bytes = sum(int(obj.get('Size', 0) or 0) for obj in objs)
+    return dict(bucket=bucket, region=region, prefix=prefix, objects=len(objs), bytes=total_bytes, gb=round(total_bytes / (1024 ** 3), 4))
 
 def _head_sha256(s3, bucket:str, key:str)->str|None:
     if not hasattr(s3, 'head_object'): return None
     sha = ((s3.head_object(Bucket=bucket, Key=key) or {}).get('Metadata') or {}).get('sha256', '')
     return sha.lower() if _SHA256_RE.match(str(sha).lower()) else None
+
+def _existing_sha256(s3, bucket:str, key:str)->str|None:
+    sha = _head_sha256(s3, bucket, key)
+    if sha or not hasattr(s3, 'get_object'): return sha
+    body = (s3.get_object(Bucket=bucket, Key=key) or {}).get('Body')
+    return hashlib.sha256(body.read()).hexdigest() if body is not None else None
 
 def publish_wheel(dist_dir:str|Path, bucket:str, *, region:str='fsn1', endpoint_url:str=None, prefix:str='simple', s3_client=None)->dict:
     "Upload .whl files from dist_dir to Hetzner S3 and regenerate deterministic PEP-503 simple HTML indexes."
@@ -90,25 +98,35 @@ def publish_wheel(dist_dir:str|Path, bucket:str, *, region:str='fsn1', endpoint_
     pref, wheels = prefix.strip('/'), sorted(Path(dist_dir).glob('*.whl'))
     if not wheels: raise FileNotFoundError(f'No .whl files found in {dist_dir}')
     pkgs, touched = {}, set()
-    for obj in s3.list_objects_v2(Bucket=bucket, Prefix=f'{pref}/').get('Contents') or []:
+    for obj in _list_objects(s3, bucket, f'{pref}/'):
         parts = obj['Key'].split('/')
         if len(parts) >= 3 and parts[-1].endswith('.whl'): pkgs.setdefault(parts[-2], {}).setdefault(parts[-1], None)
-    uploaded = []
+    pending, skipped = [], []
     for whl in wheels:
         raw = whl.read_bytes()
         sha, pkg = hashlib.sha256(raw).hexdigest(), normalize_pkg(whl.name.split('-', 1)[0])
         key = f'{pref}/{pkg}/{whl.name}'
+        if whl.name in pkgs.get(pkg, {}):
+            remote = _existing_sha256(s3, bucket, key)
+            if remote != sha:
+                raise ValueError(f'Refusing to overwrite existing wheel {key} (remote sha256={remote or "unknown"}, local={sha})')
+            pkgs[pkg][whl.name] = sha
+            touched.add(pkg)
+            skipped.append(dict(package=pkg, filename=whl.name, key=key, sha256=sha))
+        else: pending.append((pkg, whl.name, key, raw, sha))
+    uploaded = []
+    for pkg, fn, key, raw, sha in pending:
         s3.put_object(Bucket=bucket, Key=key, Body=raw, ContentType='application/octet-stream', Metadata={'sha256': sha})
-        pkgs.setdefault(pkg, {})[whl.name] = sha
+        pkgs.setdefault(pkg, {})[fn] = sha
         touched.add(pkg)
-        uploaded.append(dict(package=pkg, filename=whl.name, key=key, sha256=sha))
+        uploaded.append(dict(package=pkg, filename=fn, key=key, sha256=sha))
     for pkg in sorted(touched):
         files = {fn: sha or _head_sha256(s3, bucket, f'{pref}/{pkg}/{fn}') for fn, sha in pkgs[pkg].items()}
         links = '\n'.join(f'  <a href="{html.escape(fn)}{f"#sha256={sha}" if sha else ""}">{html.escape(fn)}</a><br>' for fn, sha in sorted(files.items()))
         s3.put_object(Bucket=bucket, Key=f'{pref}/{pkg}/index.html', Body=f'<!doctype html><html><body>\n{links}\n</body></html>\n'.encode(), ContentType='text/html; charset=utf-8')
     root_links = '\n'.join(f'  <a href="{html.escape(p)}/">{html.escape(p)}</a><br>' for p in sorted(pkgs))
     s3.put_object(Bucket=bucket, Key=f'{pref}/index.html', Body=f'<!doctype html><html><body>\n{root_links}\n</body></html>\n'.encode(), ContentType='text/html; charset=utf-8')
-    return dict(bucket=bucket, region=region, prefix=pref, uploaded=uploaded, packages=sorted(pkgs))
+    return dict(bucket=bucket, region=region, prefix=pref, uploaded=uploaded, skipped=skipped, packages=sorted(pkgs))
 
 async def list_buckets(api, *, region:str='fsn1', endpoint_url:str=None, s3_client=None)->ResultList:
     "List Hetzner Object Storage buckets in the configured region."

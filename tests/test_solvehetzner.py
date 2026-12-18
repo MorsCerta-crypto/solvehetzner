@@ -157,11 +157,23 @@ def test_storage_bucket_worm_usage_and_publish_wheel(tmp_path):
 
     old_sha = 'b' * 64
     s3.put_object('ease-pypi', 'simple/ease-sdk/ease_sdk-0.8.0-py3-none-any.whl', b'old1', Metadata={'sha256': old_sha})
-    (tmp_path / 'ease_sdk-0.9.0-py3-none-any.whl').write_bytes(b'PK-fake-wheel-bytes')
+    whl_path = tmp_path / 'ease_sdk-0.9.0-py3-none-any.whl'
+    whl_path.write_bytes(b'PK-fake-wheel-bytes')
     res = publish_wheel(tmp_path, 'ease-pypi', s3_client=s3)
     idx = s3.objs['simple/ease-sdk/index.html'].decode()
-    assert res['packages'] == ['ease-sdk'] and f"#sha256={res['uploaded'][0]['sha256']}" in idx
+    assert res['packages'] == ['ease-sdk'] and f"#sha256={res['uploaded'][0]['sha256']}" in idx and res['skipped'] == []
     assert f'ease_sdk-0.8.0-py3-none-any.whl#sha256={old_sha}' in idx
+
+    res_same = publish_wheel(tmp_path, 'ease-pypi', s3_client=s3)
+    assert res_same['uploaded'] == [] and len(res_same['skipped']) == 1
+    assert res_same['skipped'][0]['sha256'] == res['uploaded'][0]['sha256']
+
+    whl_path.write_bytes(b'PK-tampered-wheel-bytes')
+    (tmp_path / 'ease_sdk-0.9.1-py3-none-any.whl').write_bytes(b'PK-sibling-wheel')
+    with pytest.raises(ValueError, match='Refusing to overwrite'): publish_wheel(tmp_path, 'ease-pypi', s3_client=s3)
+    assert s3.objs['simple/ease-sdk/ease_sdk-0.9.0-py3-none-any.whl'] == b'PK-fake-wheel-bytes'
+    assert 'simple/ease-sdk/ease_sdk-0.9.1-py3-none-any.whl' not in s3.objs
+
     usage = bucket_usage('ease-pypi', s3_client=s3)
     assert usage['objects'] >= 3 and usage['bytes'] > 0
 
