@@ -136,7 +136,7 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
         blocks.append(f'{_env_host(f"mail.{domain}", env)} {{\n{tls_line}  reverse_proxy mailpit:8025\n}}')
         blocks.append(f'{_env_host(f"s3.{domain}", env)} {{\n{tls_line}  reverse_proxy s3:8333\n}}')
     else:
-        blocks.append(f'{pypi_host} {{\n  basic_auth /simple/* {{\n    {{$PYPI_USER}} {{$PYPI_HASH}}\n  }}\n  reverse_proxy {{$HETZNER_S3_PYPI_ORIGIN}}\n}}')
+        blocks.append(f'{pypi_host} {{\n  basic_auth {{\n    {{$PYPI_USER}} {{$PYPI_HASH}}\n  }}\n  reverse_proxy pypi-proxy:8080 {{\n    header_up -Authorization\n  }}\n}}')
     for host, pid, port in product_routes: blocks.append(f'{host} {{\n{tls_line}  reverse_proxy {pid}:{port}\n}}')
     if has_kanzlei:
         if is_local: blocks.append(f'{_env_host(f"sites.{domain}", env)} {{\n{tls_line}  reverse_proxy kanzlei:8000\n}}')
@@ -154,7 +154,7 @@ def _product_deps(p:dict, is_local:bool, has_core:bool, has_lg:bool)->dict:
                 's3': dict(condition='service_healthy')}
             if has_core: deps['core'] = dict(condition='service_healthy')
     else:
-        deps = {'zitadel': dict(condition='service_started')} if is_core else ({'core': dict(condition='service_healthy')} if has_core else {})
+        deps = {'zitadel': dict(condition='service_healthy')} if is_core else ({'core': dict(condition='service_healthy')} if has_core else {})
     if p['uses_clamav']: deps['clamav'] = dict(condition='service_healthy')
     if pid == 'legal' and has_lg: deps['legal-graph'] = dict(condition='service_started')
     return deps
@@ -213,6 +213,7 @@ def _render_infra_services(ws:Path, *, is_local:bool, env_dir:str, registry:str,
     caddy_aliases = [auth_host, _env_host(f'mail.{domain}', 'local'), _env_host(f's3.{domain}', 'local')] if is_local else []
     caddy = dict(image='caddy:2-alpine', restart='unless-stopped', ports=['127.0.0.1:80:80', '127.0.0.1:443:443'] if is_local else ['80:80', '443:443'],
         volumes=caddy_vols, networks={'ease-internal': dict(aliases=caddy_aliases)} if is_local else ['ease-internal'])
+    if not is_local: caddy['env_file'] = [f'{env_dir}/caddy.env']
     clamav = dict(image='clamav/clamav-debian:latest' if is_local else 'clamav/clamav:stable', restart='unless-stopped',
         volumes=['clamav_db:/var/lib/clamav'], networks=['ease-internal'],
         healthcheck=dict(test=['CMD', 'clamdscan', '--ping', '3'], interval='10s', timeout='10s', start_period='180s', retries=30))
@@ -250,8 +251,13 @@ def _render_infra_services(ws:Path, *, is_local:bool, env_dir:str, registry:str,
         services.update(lsvcs)
         volumes.update(lvols)
     else:
-        services['zitadel'] = dict(image='ghcr.io/zitadel/zitadel:latest', restart='unless-stopped', command=['start'],
-            env_file=[f'{env_dir}/zitadel.env'], networks=['ease-internal'])
+        services['pypi-proxy'] = dict(image='python:3.13-slim', restart='unless-stopped', command=['python', '/app/pypi_proxy.py'],
+            env_file=[f'{env_dir}/pypi-proxy.env'], volumes=['./pypi_proxy.py:/app/pypi_proxy.py:ro'], networks=['ease-internal'],
+            healthcheck=_http_healthcheck(8080, '/health', 'pypi-proxy'))
+        services['zitadel'] = dict(image='ghcr.io/zitadel/zitadel:latest', restart='unless-stopped',
+            command=['start-from-init', '--masterkeyFromEnv', '--tlsMode', 'external'],
+            env_file=[f'{env_dir}/zitadel.env'], volumes=['./zitadel:/zitadel-init'], networks=['ease-internal'],
+            healthcheck=dict(test=['CMD', '/app/zitadel', 'ready'], interval='5s', timeout='5s', start_period='20s', retries=40))
     if has_lg:
         lg_img = 'ease-local/legal-graph:latest' if is_local else f'${{{_image_env_var("legal-graph")}:-{registry}/legal-graph:latest}}'
         lg = dict(image=lg_img, restart='unless-stopped', env_file=[f'{env_dir}/legal-graph.env'], networks=['ease-internal'])
@@ -286,7 +292,8 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
     if is_local and has_kanzlei: caddy_aliases.append(_env_host(f'sites.{domain}', env))
     caddyfile = _render_caddyfile(env, auth_host, pypi_host, routes, has_kanzlei, domain)
     compose = dict(services=services, networks={'ease-internal': dict(driver='bridge')}, volumes=volumes)
-    return dict(env=env, products=rendered, compose=compose, caddyfile=caddyfile, alloy=_ALLOY_CFG)
+    return dict(env=env, products=rendered, compose=compose, caddyfile=caddyfile, alloy=_ALLOY_CFG,
+        pypi_proxy=Path(__file__).with_name('pypi_proxy.py').read_text())
 
 def _verify_and_activate(hc, product:str, digest:str, env:str, health_url:str, rsc_url:str, service_token:str, rollback):
     if health_url:

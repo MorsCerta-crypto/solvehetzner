@@ -1,0 +1,55 @@
+name: Release
+'on':
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release commit belongs to main
+        if: github.ref_type == 'tag'
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.10'
+          python-version: '3.13'
+          enable-cache: false
+      - name: Build and verify wheel
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          uv build --python 3.13 --no-sources
+          uv run --no-project --find-links dist --with solvehetzner --with boto3 python - <<'PY'
+          import importlib.metadata as m, os, solvehetzner, solvehetzner.ops, solvehetzner.pypi_proxy
+          tag = os.environ['RELEASE_TAG']
+          ver = m.version('solvehetzner')
+          if tag and tag.removeprefix('v') != ver:
+              raise SystemExit(f'Tag {tag} does not match package version {ver}')
+          PY
+      - name: Publish wheel to Hetzner S3 PEP-503 index
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          HETZNER_S3_ACCESS_KEY: ${{ secrets.HETZNER_S3_ACCESS_KEY }}
+          HETZNER_S3_SECRET_KEY: ${{ secrets.HETZNER_S3_SECRET_KEY }}
+        run: |
+          if [ -n "$HETZNER_S3_ACCESS_KEY" ] && [ -n "$HETZNER_S3_SECRET_KEY" ]; then
+            uv run --no-project --find-links dist --with solvehetzner --with boto3 \
+              python -c "from solvehetzner.ops import publish_wheel; print(publish_wheel('dist', 'ease-pypi', region='fsn1'))"
+          fi
+      - name: Create GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: gh release create "$RELEASE_TAG" dist/* --verify-tag --generate-notes

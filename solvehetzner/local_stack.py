@@ -10,7 +10,7 @@ from fastcore.script import call_parse
 from .ops import (_env_host, backup_worm, discover_products, normalize_pkg, render_stack, restore_drill_local)
 
 __all__ = ['totp_code', 'ensure_local_certs', 'build_wheelhouse_index', 'serve_wheelhouse', 'render_init_db_sql',
-    'ensure_local_buckets', 'prepare_local_stack', 'up_local_stack', 'run_local_backup_drill', 'main']
+    'ensure_local_buckets', 'prepare_local_stack', 'prepare_remote_bootstrap', 'up_local_stack', 'run_local_backup_drill', 'main']
 
 _GREENMAIL_P12_PW = b'local-greenmail-keystore'
 _DEFAULT_ROLES = ('owner', 'reviewer', 'foreign_owner', 'customer')
@@ -491,29 +491,30 @@ def _write_env(path:Path, data:dict):
     path.chmod(0o600)
 
 def _pg_url(role:str, pw:str, db:str, host:str='postgres', port:int=5432)->str:
-    suffix = '?sslmode=disable' if host == 'postgres' else ''
+    suffix = '?sslmode=disable' if host == 'postgres' else '?sslmode=prefer'
     return f'postgresql://{role}:{pw}@{host}:{port}/{db}{suffix}'
 
-def _product_extra_env(pid:str, creds:dict, role_pws:dict)->dict:
-    toks = creds['service_tokens']
+def _product_extra_env(pid:str, creds:dict, role_pws:dict, *, db_host:str='postgres', env:str='local')->dict:
+    toks, is_local = creds['service_tokens'], env == 'local'
     if pid == 'legal':
-        lg_url = _pg_url('legal_graph', role_pws['legal_graph'], 'legal_graph')
+        lg_url = _pg_url('legal_graph', role_pws['legal_graph'], 'legal_graph', host=db_host)
         return dict(LEGAL_GRAPH_DATABASE_URL=lg_url, LEGAL_GRAPH_READ_URL=lg_url, WORKER_GRAPH_READ_URL=lg_url,
             EASE_EMAIL_WEBHOOK_SECRET=creds['mail_webhook_secret'])
-    by_pid = {'excel': dict(NBAGENT_SANDBOX_BACKEND='local', EASE_LOCAL_SANDBOX_MODE='local'),
-        'plan3d': dict(NBAGENT_SANDBOX_BACKEND='safepyrun', EASE_LOCAL_SANDBOX_MODE='local'),
+    by_pid = {'excel': dict(NBAGENT_SANDBOX_BACKEND='local', EASE_LOCAL_SANDBOX_MODE='local') if is_local else {},
+        'plan3d': dict(NBAGENT_SANDBOX_BACKEND='safepyrun', EASE_LOCAL_SANDBOX_MODE='local') if is_local else {},
         'zuschlag': dict(SESSION_SECRET=creds['app_session_secret'], START_ACTION_TOKEN_SECRET=creds['start_action_token_secret']),
-        'steuer': dict(STEUER_MASTER_KEY=creds['steuer_master_key']), 'kanzlei': dict(KANZLEI_SITES_IP='127.0.0.1'),
+        'steuer': dict(STEUER_MASTER_KEY=creds['steuer_master_key']),
+        'kanzlei': dict(KANZLEI_SITES_IP='127.0.0.1') if is_local else {},
         'docs': dict(SECRET_KEY=creds['app_session_secret'], EASE_EMAIL_WEBHOOK_SECRET=creds['mail_webhook_secret']),
         'webagent': dict(WEBSITE_AGENT_APP_SECRET=creds['app_session_secret'],
             WEBSITE_AGENT_WIDGET_ENCRYPTION_KEY=creds['widget_encryption_key'], EASE_RECONCILE_SERVICE_TOKEN=toks['webagent-reconcile']),
-        'planner': dict(PLANNING_API_KEY='local-mock-token'), 'visual-editing': dict(EASE_EMAIL_TOKEN=toks['visual-editing-email']),
-        'immowert': dict(IMMOWERT_INGEST_SECRET=creds['ingest_secret'])}
+        'planner': dict(PLANNING_API_KEY='local-mock-token') if is_local else {},
+        'visual-editing': dict(EASE_EMAIL_TOKEN=toks['visual-editing-email']), 'immowert': dict(IMMOWERT_INGEST_SECRET=creds['ingest_secret'])}
     return by_pid.get(pid, {})
 
-def _worker_extra_env(pid:str, roles:dict, role_pws:dict, db_name:str, w_role:str, w_url:str, creds:dict)->dict:
+def _worker_extra_env(pid:str, roles:dict, role_pws:dict, db_name:str, w_role:str, w_url:str, creds:dict, *, db_host:str='postgres')->dict:
     priv_role = roles.get('privacy_role', w_role)
-    priv_url = _pg_url(priv_role, role_pws[priv_role], db_name)
+    priv_url = _pg_url(priv_role, role_pws[priv_role], db_name, host=db_host)
     if pid in ('steuer', 'immowert'): return dict(DATABASE_PRIVACY_URL=priv_url)
     if pid == 'visual-editing': return dict(EASE_RECONCILE_TOKEN=creds['service_tokens']['visual-editing-reconcile'])
     if pid != 'rac': return {}
@@ -522,56 +523,73 @@ def _worker_extra_env(pid:str, roles:dict, role_pws:dict, db_name:str, w_role:st
         EASE_RESERVATION_RECONCILIATION_TOKEN=creds['service_tokens']['rac-reconcile'],
         EASE_NOTIFICATION_MAINTENANCE_TOKEN=creds['service_tokens']['rac-notify'])
 
-def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:str):
-    pid, roles, role_pws = p['id'], _product_roles(p), creds['role_passwords']
+def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:str, *, env:str='local',
+    db_host:str='postgres', s3_ep:str=None, s3_access_key:str=None, s3_secret_key:str=None):
+    pid, roles, role_pws, is_local = p['id'], _product_roles(p), creds['role_passwords'], env == 'local'
     db_name = _product_db_name(pid)
-    auth_url, core_url = f"https://{_env_host(f'auth.{domain}', 'local')}", f"https://{_env_host(f'core.{domain}', 'local')}"
-    app_url, s3_ep, bucket = f"https://{_env_host(p['hostname'], 'local')}", f"https://{_env_host(f's3.{domain}', 'local')}", f'ease-local-{pid}'
+    auth_url, core_url = f"https://{_env_host(f'auth.{domain}', env)}", f"https://{_env_host(f'core.{domain}', env)}"
+    app_url = f"https://{_env_host(p['hostname'], env)}"
+    ep = s3_ep or (f"https://{_env_host(f's3.{domain}', 'local')}" if is_local else 'https://fsn1.your-objectstorage.com')
+    bucket, ak, sk = f'ease-{env}-{pid}', s3_access_key or creds['s3_access_key'], s3_secret_key or creds['s3_secret_key']
     pub_keys = json.dumps({'current': _ed25519_public_hex(creds['access_signing_key'])}, separators=(',', ':'))
-    common = dict(EASE_ENVIRONMENT='local', APP_BASE_URL=app_url, EASE_PUBLIC_BASE_URL=app_url, EASE_CORE_URL=core_url,
+    common = dict(EASE_ENVIRONMENT=env, APP_BASE_URL=app_url, EASE_PUBLIC_BASE_URL=app_url, EASE_CORE_URL=core_url,
         EASE_ACCOUNT_URL=f'{core_url}/account', OIDC_ISSUER=auth_url, EASE_OIDC_ISSUER=auth_url, EASE_ACCESS_PUBLIC_KEYS=pub_keys,
-        S3_ENDPOINT_URL=s3_ep, EASE_S3_ENDPOINT=s3_ep, S3_BUCKET=bucket, EASE_S3_BUCKET=bucket, EASE_STORAGE_BUCKET=bucket,
-        S3_REGION='fsn1', AWS_DEFAULT_REGION='fsn1', AWS_ACCESS_KEY_ID=creds['s3_access_key'],
-        AWS_SECRET_ACCESS_KEY=creds['s3_secret_key'], EASE_CLAMAV_URL='tcp://clamav:3310', CLAMAV_HOST='clamav', CLAMAV_PORT='3310',
-        EASE_SMTP_HOST='mailpit', EASE_SMTP_PORT='1025', EASE_SMTP_SECURITY='starttls', EASE_SMTP_USERNAME='ease',
-        EASE_SMTP_PASSWORD=creds['mailpit_password'], EASE_EMAIL_PROVIDER='smtp', EASE_EMAIL_SENDER=f'noreply@local.{domain}',
-        EASE_DEV_TEST_RECIPIENT=f'owner@local.{domain}', EASE_SESSION_ENCRYPTION_KEY=creds['session_key'], PORT=str(p['port']))
+        S3_ENDPOINT_URL=ep, EASE_S3_ENDPOINT=ep, S3_BUCKET=bucket, EASE_S3_BUCKET=bucket, EASE_STORAGE_BUCKET=bucket, S3_REGION='fsn1',
+        AWS_DEFAULT_REGION='fsn1', AWS_ACCESS_KEY_ID=ak, AWS_SECRET_ACCESS_KEY=sk, EASE_CLAMAV_URL='tcp://clamav:3310', CLAMAV_HOST='clamav',
+        CLAMAV_PORT='3310', EASE_SESSION_ENCRYPTION_KEY=creds['session_key'], PORT=str(p['port']))
+    if is_local:
+        common.update(EASE_SMTP_HOST='mailpit', EASE_SMTP_PORT='1025', EASE_SMTP_SECURITY='starttls', EASE_SMTP_USERNAME='ease',
+            EASE_SMTP_PASSWORD=creds['mailpit_password'], EASE_EMAIL_PROVIDER='smtp', EASE_EMAIL_SENDER=f'noreply@local.{domain}',
+            EASE_DEV_TEST_RECIPIENT=f'owner@local.{domain}')
+    else: common.update(EASE_EMAIL_PROVIDER='lettermint', EASE_EMAIL_SENDER=f'noreply@{domain}')
     if llm_mode == 'mock':
         common.update(MISTRAL_BASE_URL='http://llm-mock:8090/v1', MISTRAL_API_KEY='local-mock-token',
             LLM_BASE_URL='http://llm-mock:8090/v1', LLM_API_KEY='local-mock-token')
-    common.update(_product_extra_env(pid, creds, role_pws))
-    rt_url = _pg_url(roles['runtime_role'], role_pws[roles['runtime_role']], db_name)
-    mig_url = _pg_url(roles['migration_role'], role_pws[roles['migration_role']], db_name)
+    common.update(_product_extra_env(pid, creds, role_pws, db_host=db_host, env=env))
+    rt_url = _pg_url(roles['runtime_role'], role_pws[roles['runtime_role']], db_name, host=db_host)
+    mig_url = _pg_url(roles['migration_role'], role_pws[roles['migration_role']], db_name, host=db_host)
     if pid == 'core':
-        _write_env(env_dir / 'core.env', common | dict(EASE_BASE_URL=core_url, EASE_DATABASE_URL=rt_url,
+        core_extra = dict(EASE_BASE_URL=core_url, EASE_DATABASE_URL=rt_url,
             EASE_ACCESS_SIGNING_KEY=creds['access_signing_key'], EASE_WRITER_PROBE_KEY=creds['writer_probe_key'],
-            EASE_ZITADEL_BASE_URL=auth_url, EASE_OIDC_CLIENT_ID='pending-bootstrap', EASE_OIDC_CLIENT_SECRET='pending-bootstrap',
-            PYTHONPATH='/bootstrap', EASE_COMPLIANCE_CONFIG='local_compliance:CONFIG'))
+            EASE_ZITADEL_BASE_URL=auth_url, EASE_OIDC_CLIENT_ID='pending-bootstrap', EASE_OIDC_CLIENT_SECRET='pending-bootstrap')
+        if is_local: core_extra.update(PYTHONPATH='/bootstrap', EASE_COMPLIANCE_CONFIG='local_compliance:CONFIG')
+        _write_env(env_dir / 'core.env', common | core_extra)
         _write_env(env_dir / 'core-migrate.env', dict(DATABASE_MIGRATION_URL=mig_url, EASE_DATABASE_URL=mig_url))
         _write_env(env_dir / 'core-worker.env', common | dict(EASE_DATABASE_URL=rt_url, EASE_ZITADEL_BASE_URL=auth_url))
         return
     web_env = common | dict(DATABASE_URL=rt_url, EASE_SERVICE_TOKEN=creds['service_tokens'][pid],
         OIDC_CLIENT_ID='pending-bootstrap', OIDC_CLIENT_SECRET='pending-bootstrap')
     if pid == 'website':
-        legal_docs = {f'{lang}/{slug}': f'Lokale Testfassung {lang} {slug}' for lang in ('de', 'en') for slug in ('impressum', 'datenschutz', 'agb')}
         web_env.update(EASE_PRODUCT_ID='website', WEBSITE_DATABASE_URL=rt_url, WEBSITE_SESSION_KEY=creds['session_key'],
             WEBSITE_SERVICE_TOKEN=creds['service_tokens'][pid], WEBSITE_OIDC_ISSUER=auth_url, WEBSITE_OIDC_CLIENT_ID='pending-bootstrap',
             WEBSITE_OIDC_CLIENT_SECRET='pending-bootstrap', WEBSITE_ACCOUNT_URL=f'{core_url}/account', WEBSITE_PUBLIC_URL=app_url,
-            WEBSITE_LEGAL_REVIEWED='true', WEBSITE_LEGAL_DOCUMENTS=json.dumps(legal_docs, separators=(',', ':')),
-            EASE_ASSET_S3_ENDPOINT=s3_ep, WEBSITE_ASSET_STORE=f's3://{bucket}/assets')
+            EASE_ASSET_S3_ENDPOINT=ep, WEBSITE_ASSET_STORE=f's3://{bucket}/assets')
+        if is_local:
+            legal_docs = {f'{lang}/{slug}': f'Lokale Testfassung {lang} {slug}' for lang in ('de', 'en') for slug in ('impressum', 'datenschutz', 'agb')}
+            web_env.update(WEBSITE_LEGAL_REVIEWED='true', WEBSITE_LEGAL_DOCUMENTS=json.dumps(legal_docs, separators=(',', ':')))
     _write_env(env_dir / f'{pid}.env', web_env)
-    mig_env = dict(DATABASE_MIGRATION_URL=mig_url, DATABASE_URL=mig_url, EASE_ENVIRONMENT='local')
-    if pid in ('steuer', 'visual-editing', 'immowert'): mig_env['DATABASE_ADMIN_URL'] = _pg_url('postgres', creds['postgres_password'], db_name)
+    mig_env = dict(DATABASE_MIGRATION_URL=mig_url, DATABASE_URL=mig_url, EASE_ENVIRONMENT=env)
+    if pid in ('steuer', 'visual-editing', 'immowert'): mig_env['DATABASE_ADMIN_URL'] = _pg_url('postgres', creds['postgres_password'], db_name, host=db_host)
     _write_env(env_dir / f'{pid}-migrate.env', mig_env)
     for w in p['workers']:
         if not w.get('id'): continue
         w_role = roles.get('privacy_role') if 'privacy' in w['id'] else roles.get('worker_role', roles['runtime_role'])
-        w_url, w_tok = _pg_url(w_role, role_pws[w_role], db_name), creds['service_tokens'][f"{pid}-{w['id']}"]
+        w_url, w_tok = _pg_url(w_role, role_pws[w_role], db_name, host=db_host), creds['service_tokens'][f"{pid}-{w['id']}"]
         w_env = common | dict(DATABASE_URL=w_url, EASE_PRIVACY_DATABASE_URL=w_url,
             EASE_WORKER_SERVICE_TOKEN=w_tok, EASE_PRIVACY_SERVICE_TOKEN=w_tok, EASE_WORKER_TOKEN=w_tok)
-        w_env.update(_worker_extra_env(pid, roles, role_pws, db_name, w_role, w_url, creds))
+        w_env.update(_worker_extra_env(pid, roles, role_pws, db_name, w_role, w_url, creds, db_host=db_host))
         w_fname = f"{pid}-{w['environment_file_suffix']}.env" if w.get('environment_file_suffix') else f"{pid}-worker-{w['id']}.env"
         _write_env(env_dir / w_fname, w_env)
+
+def _zitadel_env(auth_host:str, db_host:str, role_pws:dict, creds:dict, ssl_mode:str)->dict:
+    return dict(ZITADEL_MASTERKEY=creds['zitadel_masterkey'], ZITADEL_DATABASE_POSTGRES_HOST=db_host,
+        ZITADEL_DATABASE_POSTGRES_PORT='5432', ZITADEL_DATABASE_POSTGRES_DATABASE='zitadel',
+        ZITADEL_DATABASE_POSTGRES_USER_USERNAME='zitadel', ZITADEL_DATABASE_POSTGRES_USER_PASSWORD=role_pws['zitadel'],
+        ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE=ssl_mode, ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME='postgres',
+        ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD=creds['postgres_password'], ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_MODE=ssl_mode,
+        ZITADEL_TLS_ENABLED='false', ZITADEL_EXTERNALDOMAIN=auth_host, ZITADEL_EXTERNALPORT='443', ZITADEL_EXTERNALSECURE='true',
+        ZITADEL_FIRSTINSTANCE_ORG_MACHINE_MACHINE_USERNAME='ease-bootstrap', ZITADEL_FIRSTINSTANCE_ORG_MACHINE_MACHINE_NAME='EASE Bootstrap',
+        ZITADEL_FIRSTINSTANCE_ORG_MACHINE_PAT_EXPIRATIONDATE='2035-01-01T00:00:00Z', ZITADEL_FIRSTINSTANCE_PATPATH='/zitadel-init/admin.pat')
 
 def prepare_local_stack(workspace:str|Path, *, state_dir:str|Path=None, product_ids:set[str]=None,
     domain:str='ease-ai.de', wheelhouse_url:str=None, llm_mode:str='mock')->dict:
@@ -600,16 +618,7 @@ def prepare_local_stack(workspace:str|Path, *, state_dir:str|Path=None, product_
     role_pws = creds['role_passwords']
     _write_env(env_dir / 'postgres.env', dict(POSTGRES_USER='postgres', POSTGRES_PASSWORD=creds['postgres_password']))
     _write_env(env_dir / 'bootstrap-db.env', dict(PGHOST='postgres', PGUSER='postgres', PGPASSWORD=creds['postgres_password']))
-    _write_env(env_dir / 'zitadel.env',
-        dict(ZITADEL_MASTERKEY=creds['zitadel_masterkey'], ZITADEL_DATABASE_POSTGRES_HOST='postgres', ZITADEL_DATABASE_POSTGRES_PORT='5432',
-            ZITADEL_DATABASE_POSTGRES_DATABASE='zitadel', ZITADEL_DATABASE_POSTGRES_USER_USERNAME='zitadel',
-            ZITADEL_DATABASE_POSTGRES_USER_PASSWORD=role_pws['zitadel'], ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE='disable',
-            ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME='postgres', ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD=creds['postgres_password'],
-            ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_MODE='disable', ZITADEL_TLS_ENABLED='false', ZITADEL_EXTERNALDOMAIN=auth_host,
-            ZITADEL_EXTERNALPORT='443', ZITADEL_EXTERNALSECURE='true', ZITADEL_FIRSTINSTANCE_ORG_MACHINE_MACHINE_USERNAME='ease-bootstrap',
-            ZITADEL_FIRSTINSTANCE_ORG_MACHINE_MACHINE_NAME='EASE Bootstrap',
-            ZITADEL_FIRSTINSTANCE_ORG_MACHINE_PAT_EXPIRATIONDATE='2035-01-01T00:00:00Z',
-            ZITADEL_FIRSTINSTANCE_PATPATH='/zitadel-init/admin.pat'))
+    _write_env(env_dir / 'zitadel.env', _zitadel_env(auth_host, 'postgres', role_pws, creds, 'disable'))
     _write_env(env_dir / 'bootstrap-zitadel.env', dict(ZITADEL_INTERNAL_URL='http://zitadel:8080',
         ZITADEL_EXTERNAL_HOST=auth_host, ZITADEL_PAT_FILE='/zitadel-init/admin.pat'))
     _write_env(env_dir / 'mailpit.env', dict(MP_DATABASE='/data/mailpit.db',
@@ -680,6 +689,79 @@ dkim_alignment = "relaxed"
     (sdir / 'live-config.json').write_text(json.dumps(live_cfg, indent=2) + '\n')
     return dict(state_dir=str(sdir), compose_path=str(sdir / 'compose.yaml'), live_config_path=str(sdir / 'live-config.json'),
         products=[p['id'] for p in products])
+
+_DB_BOOTSTRAP_SH = r"""#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+vol=$(ls -d /mnt/HC_Volume_* 2>/dev/null | head -n1 || true)
+pg_dir="${vol:+${vol}/pgdata}"
+pg_dir="${pg_dir:-/var/lib/postgresql/pgdata}"
+sudo mkdir -p "$pg_dir" && sudo chmod 700 "$pg_dir"
+PG_DATA_DIR="$pg_dir" docker compose up -d --wait postgres
+docker compose exec -T postgres psql -U postgres -v ON_ERROR_STOP=1 < init-db.sql
+"""
+
+_APP_BOOTSTRAP_SH = r"""#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+env_name="${1:-dev}"
+if [ ! -x /srv/ease/.venv/bin/python ]; then python3 -m venv /srv/ease/.venv; fi
+if ls wheels/*.whl >/dev/null 2>&1; then
+  /srv/ease/.venv/bin/pip install -q --upgrade wheels/*.whl boto3 cryptography
+fi
+if [ -n "${SOPS_AGE_KEY_FILE:-}" ] && command -v sops >/dev/null 2>&1; then
+  for f in "secrets/${env_name}"/*.enc.env; do
+    [ -e "$f" ] || continue
+    sops -d --input-type dotenv --output-type dotenv "$f" > "${f%.enc.env}.env"
+    chmod 600 "${f%.enc.env}.env"
+  done
+fi
+docker compose up -d --wait caddy pypi-proxy
+if [ "${2:-}" = "--with-zitadel" ]; then docker compose up -d --wait zitadel; fi
+"""
+
+def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='dev', domain:str='ease-ai.de',
+    pypi_host:str='pypi.ease-ai.de', db_host:str='10.24.0.200', pypi_user:str='ease', pypi_hash:str='',
+    s3_access_key:str='', s3_secret_key:str='', product_ids:set[str]=None, include_stopped:bool=True)->dict:
+    "Materialize an idempotent Hetzner app-1 + db-1 bootstrap bundle reusing render_stack, render_init_db_sql, and env builders."
+    if env not in ('dev', 'prod'): raise ValueError(f'env must be dev or prod, got {env!r}')
+    ws, root = Path(workspace).resolve(), Path(out_dir).resolve()
+    app_dir, db_dir, env_dir = root / 'app', root / 'db', root / 'app' / 'secrets' / env
+    for d in (app_dir, db_dir, env_dir, app_dir / 'zitadel'): d.mkdir(parents=True, exist_ok=True)
+    products = discover_products(ws, product_ids=product_ids, include_stopped=include_stopped, always_include_core=True)
+    creds = _load_or_create_creds(root / 'credentials.json', products)
+    stack = render_stack(ws, env=env, domain=domain, pypi_host=pypi_host, product_ids=product_ids, include_stopped=include_stopped)
+    (app_dir / 'compose.yaml').write_text(yaml.safe_dump(stack['compose'], sort_keys=False))
+    (app_dir / 'Caddyfile').write_text(stack['caddyfile'])
+    (app_dir / 'config.alloy').write_text(stack['alloy'])
+    (app_dir / 'pypi_proxy.py').write_text(stack['pypi_proxy'])
+    (app_dir / 'bootstrap_zitadel.py').write_text(_BOOTSTRAP_ZITADEL_SCRIPT)
+    for p_sh, body in ((app_dir / 'bootstrap-app.sh', _APP_BOOTSTRAP_SH), (db_dir / 'bootstrap-db.sh', _DB_BOOTSTRAP_SH)):
+        p_sh.write_text(body)
+        p_sh.chmod(0o755)
+    auth_host, core_url = _env_host(f'auth.{domain}', env), f"https://{_env_host(f'core.{domain}', env)}"
+    role_pws, ak, sk = creds['role_passwords'], s3_access_key or os.environ.get('HETZNER_S3_ACCESS_KEY', ''), s3_secret_key or os.environ.get('HETZNER_S3_SECRET_KEY', '')
+    _write_env(env_dir / 'caddy.env', dict(PYPI_USER=pypi_user, PYPI_HASH=pypi_hash))
+    _write_env(env_dir / 'pypi-proxy.env', dict(PYPI_S3_BUCKET='ease-pypi', PYPI_S3_REGION='fsn1',
+        PYPI_S3_ENDPOINT='https://fsn1.your-objectstorage.com', HETZNER_S3_ACCESS_KEY=ak, HETZNER_S3_SECRET_KEY=sk))
+    _write_env(env_dir / 'zitadel.env', _zitadel_env(auth_host, db_host, role_pws, creds, 'prefer'))
+    _write_env(env_dir / 'mail-relay.env', dict(EASE_ENVIRONMENT=env, EASE_CORE_URL=core_url,
+        DATABASE_URL=_pg_url('ease_mail_relay', role_pws['ease_mail_relay'], 'ease_mail_relay', host=db_host),
+        EASE_MAIL_RELAY_CONFIG='/etc/ease/mail-relay.toml', LEGAL_EMAIL_WEBHOOK_SECRET=creds['mail_webhook_secret']))
+    if any(p['id'] == 'legal' for p in products):
+        _write_env(env_dir / 'legal-graph.env', dict(EASE_ENVIRONMENT=env,
+            DATABASE_URL=_pg_url('legal_graph', role_pws['legal_graph'], 'legal_graph', host=db_host)))
+    for p in products: _product_env_files(env_dir, p, creds, domain, 'live', env=env, db_host=db_host, s3_access_key=ak, s3_secret_key=sk)
+    pg_hc = dict(test=['CMD-SHELL', 'pg_isready -U postgres'], interval='3s', timeout='3s', retries=40)
+    db_compose = dict(services=dict(postgres=dict(image='pgvector/pgvector:pg17', restart='unless-stopped', env_file=['./postgres.env'],
+        ports=[f'{db_host}:5432:5432'], volumes=['${PG_DATA_DIR:-/var/lib/postgresql/pgdata}:/var/lib/postgresql/data'], healthcheck=pg_hc)))
+    (db_dir / 'compose.yaml').write_text(yaml.safe_dump(db_compose, sort_keys=False))
+    _write_env(db_dir / 'postgres.env', dict(POSTGRES_USER='postgres', POSTGRES_PASSWORD=creds['postgres_password']))
+    _write_env(db_dir / 'backup.env', dict(DATABASE_URL=_pg_url('postgres', creds['postgres_password'], 'ease_core', host=db_host),
+        HETZNER_WORM_S3_ENDPOINT='https://nbg1.your-objectstorage.com', HETZNER_S3_ACCESS_KEY=ak, HETZNER_S3_SECRET_KEY=sk,
+        EASE_BACKUP_ENCRYPTION_KEY=creds['backup_key'], EASE_WORM_BUCKET=f'ease-{env}-worm-backups'))
+    (db_dir / 'init-db.sql').write_text(render_init_db_sql(products, creds))
+    return dict(env=env, out_dir=str(root), app_dir=str(app_dir), db_dir=str(db_dir), products=[p['id'] for p in products])
 
 def _docker_pg_helpers(compose_file:Path, pg_password:str):
     base = ['docker', 'compose', '-f', str(compose_file), 'exec', '-T', '-e', f'PGPASSWORD={pg_password}', 'postgres']
@@ -779,6 +861,7 @@ def main(
             dist_dir=dist_dir, wheelhouse_port=port, llm_mode=llm_mode), indent=2))
     elif cmd == 'serve-wheels': serve_wheelhouse(dist_dir, port=port)
     elif cmd == 'backup-drill': print(json.dumps(run_local_backup_drill(state_dir, db_name=db), indent=2))
+    elif cmd == 'prepare-remote': print(json.dumps(prepare_remote_bootstrap(workspace, state_dir, env=env, product_ids=pids), indent=2))
     elif cmd == 'render':
         out = render_stack(workspace, env=env, product_ids=pids)
         print(json.dumps(dict(env=out['env'], products=out['products'], services=sorted(out['compose']['services'])), indent=2))

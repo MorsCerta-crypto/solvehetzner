@@ -1,12 +1,18 @@
 "Focused tests for solvehetzner read-only guards, Kanzlei PII redaction, Hetzner Cloud/DNS/S3/Costs/Privacy, ops, and local stack."
 
 import base64, io, json, os
+from datetime import datetime, timezone
+from http.server import ThreadingHTTPServer
+import threading
+from urllib.error import HTTPError
 import httpx, pytest, respx, yaml
 from solvehetzner import ENDPOINTS, HetznerApi, ReadOnlyViolation, Redactor, assert_read_only, kanzlei_report
 from solvehetzner.cli import run_cli
 from solvehetzner.dns import ensure_wildcard
-from solvehetzner.local_stack import build_wheelhouse_index, prepare_local_stack, run_local_backup_drill, totp_code, up_local_stack
+from solvehetzner.local_stack import (build_wheelhouse_index, prepare_local_stack, prepare_remote_bootstrap,
+    run_local_backup_drill, totp_code, up_local_stack)
 from solvehetzner.ops import (backup_worm, decrypt_backup, deploy, publish_wheel, render_sops_config, render_stack, restore_drill)
+from solvehetzner.pypi_proxy import make_handler, resolve_pypi_path, sign_s3_request
 from solvehetzner.storage import bucket_usage, ensure_bucket, verify_bucket_worm
 
 _PRODUCT_YAML = """id: legal
@@ -169,7 +175,11 @@ def test_ops_render_stack_deploy_and_worm_restore(tmp_path):
     assert svcs['legal-fast']['env_file'] == ['./secrets/dev/legal-worker-fast.env']
     assert 'uptime-kuma' in svcs and svcs['uptime-kuma']['profiles'] == ['obs', 'all']
     assert 'grafana' in svcs and 'loki' in svcs
-    assert 'HETZNER_S3_PYPI_ORIGIN' in stack['caddyfile'] and 'on_demand_tls' not in stack['caddyfile']
+    assert svcs['caddy']['env_file'] == ['./secrets/dev/caddy.env']
+    assert svcs['pypi-proxy']['env_file'] == ['./secrets/dev/pypi-proxy.env']
+    assert '--tlsMode' in svcs['zitadel']['command'] and 'start-from-init' in svcs['zitadel']['command']
+    assert 'reverse_proxy pypi-proxy:8080' in stack['caddyfile'] and 'header_up -Authorization' in stack['caddyfile']
+    assert 'on_demand_tls' not in stack['caddyfile'] and 'sign_s3_request' in stack['pypi_proxy']
 
     (ws / 'kanzlei-website' / 'ease').mkdir(parents=True)
     (ws / 'kanzlei-website' / 'ease' / 'product.yaml').write_text('id: kanzlei\nhostname: kanzlei.ease-ai.de\nweb:\n  port: 8000\n')
@@ -296,3 +306,59 @@ def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
     s_env2 = dict(ln.split('=', 1) for ln in (sdir / 'env' / 'steuer.env').read_text().splitlines() if '=' in ln)
     lcfg2 = json.loads((sdir / 'live-config.json').read_text())
     assert s_env2['OIDC_CLIENT_ID'] == 'real-oidc-val' and lcfg2['roles']['owner']['totp_secret'] == 'JBSWY3DPEHPK3PXP'
+
+def test_pypi_proxy_and_remote_bootstrap(tmp_path):
+    assert resolve_pypi_path('/simple') == ('/simple/', None)
+    assert resolve_pypi_path('/simple/') == (None, 'simple/index.html')
+    assert resolve_pypi_path('/simple/Ease_SDK') == ('/simple/ease-sdk/', None)
+    assert resolve_pypi_path('/simple/Ease_SDK/') == (None, 'simple/ease-sdk/index.html')
+    assert resolve_pypi_path('/simple/ease_sdk/ease_sdk-1.0.0-py3-none-any.whl') == (None, 'simple/ease-sdk/ease_sdk-1.0.0-py3-none-any.whl')
+    for bad in ('/', '/simple/../secret', '/simple/ease-sdk/secret.env', '/simple/a/b/c.whl'): assert resolve_pypi_path(bad) == (None, None)
+
+    url, hdrs = sign_s3_request('GET', 'https://fsn1.your-objectstorage.com', 'fsn1', 'ease-pypi',
+        'simple/ease-sdk/index.html', 'AKIA', 'SECRET', now=datetime(2026, 12, 18, 10, 0, 0, tzinfo=timezone.utc))
+    assert url == 'https://fsn1.your-objectstorage.com/ease-pypi/simple/ease-sdk/index.html'
+    assert hdrs['Authorization'].startswith('AWS4-HMAC-SHA256 Credential=AKIA/20261218/fsn1/s3/aws4_request,')
+
+    objs = {'/ease-pypi/simple/ease-sdk/index.html': (b'<a href="x.whl">x</a>', 'text/html; charset=utf-8')}
+    class _Resp(io.BytesIO):
+        def __init__(self, data, ctype):
+            super().__init__(data)
+            self.headers = {'Content-Type': ctype, 'Content-Length': str(len(data))}
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+    def _opener(req, timeout=30):
+        path = '/' + req.full_url.split('://', 1)[1].split('/', 1)[1]
+        if path not in objs: raise HTTPError(req.full_url, 403, 'Forbidden', {}, None)
+        return _Resp(*objs[path])
+    cfg = dict(bucket='ease-pypi', region='fsn1', endpoint='https://fsn1.your-objectstorage.com',
+        prefix='simple', access_key='ak', secret_key='sk')
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(cfg, opener=_opener))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f'http://127.0.0.1:{srv.server_address[1]}'
+        assert httpx.get(f'{base}/health').text == 'ok\n'
+        assert httpx.get(f'{base}/simple/Ease_SDK', follow_redirects=False).headers['location'] == '/simple/ease-sdk/'
+        assert b'x.whl' in httpx.get(f'{base}/simple/ease_sdk/').content
+        assert httpx.get(f'{base}/simple/missing/').status_code == 404
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    ws = tmp_path / 'ws'
+    (ws / 'rsc' / 'ease').mkdir(parents=True)
+    (ws / 'rsc' / 'ease' / 'product.yaml').write_text(_CORE_YAML)
+    (ws / 'steuerberater-platform' / 'ease').mkdir(parents=True)
+    (ws / 'steuerberater-platform' / 'ease' / 'product.yaml').write_text(_STEUER_YAML)
+    out = prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
+    app_d, db_d = tmp_path / 'bundle' / 'app', tmp_path / 'bundle' / 'db'
+    assert set(out['products']) == {'core', 'steuer'}
+    assert (app_d / 'pypi_proxy.py').is_file() and (app_d / 'bootstrap-app.sh').stat().st_mode & 0o111
+    assert 'PYPI_S3_BUCKET=ease-pypi' in (app_d / 'secrets' / 'dev' / 'pypi-proxy.env').read_text()
+    assert 'PYPI_HASH=$2a$14$hash' in (app_d / 'secrets' / 'dev' / 'caddy.env').read_text()
+    st_env = (app_d / 'secrets' / 'dev' / 'steuer.env').read_text()
+    assert 'EASE_PUBLIC_BASE_URL=https://steuer.dev.ease-ai.de' in st_env and '10.24.0.200:5432/ease_steuer' in st_env
+    assert 'OIDC_CLIENT_ID=' in st_env and 'S3_BUCKET=ease-dev-steuer' in st_env
+    assert 'steuer_privacy:' in (app_d / 'secrets' / 'dev' / 'steuer-worker-encrypted-documents.env').read_text()
+    assert '10.24.0.200:5432:5432' in (db_d / 'compose.yaml').read_text() and 'CREATE ROLE "steuer_privacy"' in (db_d / 'init-db.sql').read_text()
