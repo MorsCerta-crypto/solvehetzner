@@ -356,9 +356,11 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert set(out['products']) == {'core', 'steuer'}
     assert (app_d / 'pypi_proxy.py').is_file() and (app_d / 'bootstrap-app.sh').stat().st_mode & 0o111
     assert 'PYPI_S3_BUCKET=ease-pypi' in (app_d / 'secrets' / 'dev' / 'pypi-proxy.env').read_text()
-    assert 'PYPI_HASH=$2a$14$hash' in (app_d / 'secrets' / 'dev' / 'caddy.env').read_text()
+    assert "PYPI_HASH='$2a$14$hash'" in (app_d / 'secrets' / 'dev' / 'caddy.env').read_text()
     st_env = (app_d / 'secrets' / 'dev' / 'steuer.env').read_text()
     assert 'EASE_PUBLIC_BASE_URL=https://steuer.dev.ease-ai.de' in st_env and '10.24.0.200:5432/ease_steuer' in st_env
     assert 'OIDC_CLIENT_ID=' in st_env and 'S3_BUCKET=ease-dev-steuer' in st_env
     assert 'steuer_privacy:' in (app_d / 'secrets' / 'dev' / 'steuer-worker-encrypted-documents.env').read_text()
-    assert '10.24.0.200:5432:5432' in (db_d / 'compose.yaml').read_text() and 'CREATE ROLE "steuer_privacy"' in (db_d / 'init-db.sql').read_text()
+    db_comp = (db_d / 'compose.yaml').read_text()
+    assert 'image: postgres:17' in db_comp and 'pgvector' not in db_comp
+    assert '10.24.0.200:5432:5432' in db_comp and 'CREATE ROLE "steuer_privacy"' in (db_d / 'init-db.sql').read_text()

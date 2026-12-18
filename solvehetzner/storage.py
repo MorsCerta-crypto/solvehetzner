@@ -1,6 +1,6 @@
 "Hetzner Object Storage (S3-compatible, fsn1/nbg1) helpers: bucket creation with Object Lock, WORM verification, usage, and PEP-503 wheel publish."
 
-import hashlib, html, os, re
+import hashlib, html, os, re, time
 from pathlib import Path
 from .models import ResultList
 
@@ -21,8 +21,16 @@ def s3_client(region:str='fsn1', *, endpoint_url:str=None, access_key:str=None, 
     sk = secret_key or os.environ.get('HETZNER_S3_SECRET_KEY') or os.environ.get('AWS_SECRET_ACCESS_KEY')
     return boto3.client('s3', endpoint_url=ep, region_name=region, aws_access_key_id=ak, aws_secret_access_key=sk)
 
+def _retry_no_such_bucket(fn, *, retries:int=5, delay:float=1.0, sleep_fn=time.sleep):
+    for attempt in range(retries):
+        try: return fn()
+        except Exception as e:
+            code = getattr(e, 'response', {}).get('Error', {}).get('Code', '')
+            if ('NoSuchBucket' not in str(e) and code != 'NoSuchBucket') or attempt + 1 >= retries: raise
+            sleep_fn(delay)
+
 def ensure_bucket(bucket:str, *, region:str='fsn1', versioning:bool=True, object_lock:bool=False,
-    retention_days:int=None, retention_mode:str='COMPLIANCE', endpoint_url:str=None, s3_client=None)->dict:
+    retention_days:int=None, retention_mode:str='COMPLIANCE', endpoint_url:str=None, s3_client=None, sleep_fn=time.sleep)->dict:
     "Idempotently create a Hetzner S3 bucket, enforcing `ObjectLockEnabledForBucket=True` at creation time when required."
     s3 = s3_client or globals()['s3_client'](region, endpoint_url=endpoint_url)
     existing = {b['Name'] for b in (s3.list_buckets().get('Buckets') or [])}
@@ -31,11 +39,12 @@ def ensure_bucket(bucket:str, *, region:str='fsn1', versioning:bool=True, object
         kw = dict(Bucket=bucket)
         if object_lock: kw['ObjectLockEnabledForBucket'] = True
         s3.create_bucket(**kw)
-    if versioning or object_lock: s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration=dict(Status='Enabled'))
+    if versioning or object_lock:
+        _retry_no_such_bucket(lambda: s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration=dict(Status='Enabled')), sleep_fn=sleep_fn)
     if object_lock and retention_days is not None:
         if retention_days < 1: raise ValueError('retention_days must be >= 1')
-        s3.put_object_lock_configuration(Bucket=bucket, ObjectLockConfiguration=dict(
-            ObjectLockEnabled='Enabled', Rule=dict(DefaultRetention=dict(Mode=retention_mode, Days=int(retention_days)))))
+        _retry_no_such_bucket(lambda: s3.put_object_lock_configuration(Bucket=bucket, ObjectLockConfiguration=dict(
+            ObjectLockEnabled='Enabled', Rule=dict(DefaultRetention=dict(Mode=retention_mode, Days=int(retention_days))))), sleep_fn=sleep_fn)
     return dict(bucket=bucket, region=region, created=created, versioning=bool(versioning or object_lock),
         object_lock=bool(object_lock), retention_mode=retention_mode if object_lock and retention_days else None,
         retention_days=retention_days if object_lock else None)

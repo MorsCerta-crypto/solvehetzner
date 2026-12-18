@@ -478,7 +478,16 @@ _PRESERVE_ENV_KEYS = frozenset({'OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'EASE_OI
 
 def _read_env(path:Path)->dict:
     if not path.is_file(): return {}
-    return dict(ln.split('=', 1) for ln in path.read_text().splitlines() if '=' in ln and not ln.lstrip().startswith('#'))
+    out = {}
+    for ln in path.read_text().splitlines():
+        if '=' not in ln or ln.lstrip().startswith('#'): continue
+        k, v = ln.split('=', 1)
+        out[k] = v[1:-1] if len(v) >= 2 and v[0] == "'" and v[-1] == "'" else v
+    return out
+
+def _fmt_env_val(val)->str:
+    s = str(val)
+    return f"'{s}'" if '$' in s and "'" not in s else s
 
 def _write_env(path:Path, data:dict):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -487,7 +496,7 @@ def _write_env(path:Path, data:dict):
     for k in _PRESERVE_ENV_KEYS:
         old = prev.get(k, '')
         if old and old != 'pending-bootstrap' and merged.get(k, '') in ('', 'pending-bootstrap'): merged[k] = old
-    path.write_text('\n'.join(f'{k}={v}' for k, v in merged.items()) + '\n')
+    path.write_text('\n'.join(f'{k}={_fmt_env_val(v)}' for k, v in merged.items()) + '\n')
     path.chmod(0o600)
 
 def _pg_url(role:str, pw:str, db:str, host:str='postgres', port:int=5432)->str:
@@ -753,7 +762,7 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
             DATABASE_URL=_pg_url('legal_graph', role_pws['legal_graph'], 'legal_graph', host=db_host)))
     for p in products: _product_env_files(env_dir, p, creds, domain, 'live', env=env, db_host=db_host, s3_access_key=ak, s3_secret_key=sk)
     pg_hc = dict(test=['CMD-SHELL', 'pg_isready -U postgres'], interval='3s', timeout='3s', retries=40)
-    db_compose = dict(services=dict(postgres=dict(image='pgvector/pgvector:pg17', restart='unless-stopped', env_file=['./postgres.env'],
+    db_compose = dict(services=dict(postgres=dict(image='postgres:17', restart='unless-stopped', env_file=['./postgres.env'],
         ports=[f'{db_host}:5432:5432'], volumes=['${PG_DATA_DIR:-/var/lib/postgresql/pgdata}:/var/lib/postgresql/data'], healthcheck=pg_hc)))
     (db_dir / 'compose.yaml').write_text(yaml.safe_dump(db_compose, sort_keys=False))
     _write_env(db_dir / 'postgres.env', dict(POSTGRES_USER='postgres', POSTGRES_PASSWORD=creds['postgres_password']))

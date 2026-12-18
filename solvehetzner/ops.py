@@ -81,7 +81,7 @@ def _apply_local_ca(svc:dict)->dict:
     return svc
 
 def _local_backing_services(ws:Path, env_dir:str, wh_url:str, auth_host:str, core_img:str)->tuple[dict, dict]:
-    svcs = {'postgres': dict(image='pgvector/pgvector:pg17', restart='unless-stopped', env_file=[f'{env_dir}/postgres.env'],
+    svcs = {'postgres': dict(image='postgres:17', restart='unless-stopped', env_file=[f'{env_dir}/postgres.env'],
         ports=['127.0.0.1:55432:5432'], volumes=['postgres_data:/var/lib/postgresql/data'], networks=['ease-internal'],
         healthcheck=dict(test=['CMD-SHELL', 'pg_isready -U postgres'], interval='3s', timeout='3s', retries=40))}
     svcs['s3'] = dict(image='chrislusf/seaweedfs:4.48', restart='unless-stopped', command=['mini', '-dir=/data', '-s3.config=/config/s3.json'],
@@ -96,7 +96,7 @@ def _local_backing_services(ws:Path, env_dir:str, wh_url:str, auth_host:str, cor
     svcs['llm-mock'] = dict(image='python:3.13-slim', restart='unless-stopped', command=['python', '/bootstrap/llm_mock.py'],
         volumes=['./bootstrap:/bootstrap:ro'], networks=['ease-internal'],
         healthcheck=_http_healthcheck(8090, '/health', 'llm-mock', interval='5s', retries=20))
-    svcs['bootstrap-db'] = dict(image='pgvector/pgvector:pg17', restart='no', env_file=[f'{env_dir}/bootstrap-db.env'],
+    svcs['bootstrap-db'] = dict(image='postgres:17', restart='no', env_file=[f'{env_dir}/bootstrap-db.env'],
         command=['psql', '-v', 'ON_ERROR_STOP=1', '-f', '/bootstrap/init-db.sql'], volumes=['./bootstrap:/bootstrap:ro'],
         networks=['ease-internal'], depends_on=dict(postgres=dict(condition='service_healthy')))
     svcs['zitadel'] = dict(image='ghcr.io/zitadel/zitadel:latest', restart='unless-stopped',
@@ -113,7 +113,7 @@ def _local_backing_services(ws:Path, env_dir:str, wh_url:str, auth_host:str, cor
         volumes=['./bootstrap:/bootstrap:ro', './env:/state/env', './manifests:/manifests:ro', './credentials.json:/state/credentials.json:ro',
             './live-config.json:/state/live-config.json'],
         networks=['ease-internal'], depends_on={'core': dict(condition='service_healthy'), 'bootstrap-zitadel': dict(condition='service_completed_successfully')}))
-    svcs['backup-runner'] = _apply_local_ca(dict(image='pgvector/pgvector:pg17', restart='no', profiles=['backup', 'all'],
+    svcs['backup-runner'] = _apply_local_ca(dict(image='postgres:17', restart='no', profiles=['backup', 'all'],
         command=['sh', '-c', 'echo "Use solvehetzner-local backup-drill for encrypted WORM backup + restore verification."'],
         env_file=[f'{env_dir}/backup.env'], volumes=['./bootstrap:/bootstrap:ro'], networks=['ease-internal'],
         depends_on=dict(postgres=dict(condition='service_healthy'), s3=dict(condition='service_healthy'))))
