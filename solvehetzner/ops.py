@@ -121,7 +121,7 @@ def _local_backing_services(ws:Path, env_dir:str, wh_url:str, auth_host:str, cor
     svcs['zitadel-login'] = _zitadel_login_svc(auth_host)
     svcs['bootstrap-zitadel'] = _apply_local_ca(dict(image='python:3.13-slim', restart='no',
         command=['python', '/bootstrap/bootstrap_zitadel.py'], env_file=[f'{env_dir}/bootstrap-zitadel.env'],
-        volumes=['./bootstrap:/bootstrap:ro', './zitadel:/zitadel-init:ro', './env:/state/env', './live-config.json:/state/live-config.json'],
+        volumes=['./bootstrap:/bootstrap:ro', './zitadel:/zitadel-init', './env:/state/env', './live-config.json:/state/live-config.json'],
         networks=['ease-internal'], depends_on=dict(zitadel=dict(condition='service_healthy'), s3=dict(condition='service_healthy'))))
     svcs['bootstrap-core'] = _apply_local_ca(dict(image=core_img, restart='no',
         command=['python', '/bootstrap/bootstrap_core.py'], env_file=[f'{env_dir}/core.env'], healthcheck=dict(disable=True),
