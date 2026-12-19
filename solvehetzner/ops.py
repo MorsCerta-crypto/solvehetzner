@@ -125,11 +125,11 @@ def _local_backing_services(ws:Path, env_dir:str, wh_url:str, auth_host:str, cor
     svcs['bootstrap-db'] = dict(image='postgres:17', restart='no', env_file=[f'{env_dir}/bootstrap-db.env'],
         command=['psql', '-v', 'ON_ERROR_STOP=1', '-f', '/bootstrap/init-db.sql'], volumes=['./bootstrap:/bootstrap:ro'],
         networks=['ease-internal'], depends_on=dict(postgres=dict(condition='service_healthy')))
-    svcs['zitadel'] = dict(image='ghcr.io/zitadel/zitadel:latest', restart='unless-stopped',
+    svcs['zitadel'] = _apply_local_ca(dict(image='ghcr.io/zitadel/zitadel:latest', restart='unless-stopped',
         command=['start-from-init', '--masterkeyFromEnv', '--tlsMode', 'external'], env_file=[f'{env_dir}/zitadel.env'],
         volumes=['./zitadel:/zitadel-init'], networks=['ease-internal'],
         depends_on={'bootstrap-db': dict(condition='service_completed_successfully')},
-        healthcheck=dict(test=['CMD', '/app/zitadel', 'ready'], interval='5s', timeout='5s', start_period='20s', retries=40))
+        healthcheck=dict(test=['CMD', '/app/zitadel', 'ready'], interval='5s', timeout='5s', start_period='20s', retries=40)))
     svcs['zitadel-login'] = _zitadel_login_svc(auth_host)
     svcs['bootstrap-zitadel'] = _apply_local_ca(dict(image='python:3.13-slim', restart='no',
         command=['python', '/bootstrap/bootstrap_zitadel.py'], env_file=[f'{env_dir}/bootstrap-zitadel.env'],
@@ -290,6 +290,7 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
             healthcheck=dict(test=['CMD', '/app/zitadel', 'ready'], interval='5s', timeout='5s', start_period='20s', retries=40))
         services['zitadel-login'] = _zitadel_login_svc(auth_host)
         if env == 'dev':
+            _apply_local_ca(services['zitadel'])
             services['mailpit'] = _mailpit_svc(env_dir)
             volumes['mailpit_data'] = {}
     if has_lg:

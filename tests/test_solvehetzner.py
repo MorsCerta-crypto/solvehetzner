@@ -190,6 +190,8 @@ def test_ops_render_stack_deploy_and_worm_restore(tmp_path):
     assert svcs['caddy']['env_file'] == ['./secrets/dev/caddy.env']
     assert svcs['pypi-proxy']['env_file'] == ['./secrets/dev/pypi-proxy.env']
     assert '--tlsMode' in svcs['zitadel']['command'] and 'start-from-init' in svcs['zitadel']['command']
+    assert './certs/ca-bundle.crt:/etc/ease/ca-bundle.crt:ro' in svcs['zitadel']['volumes']
+    assert svcs['zitadel']['environment']['SSL_CERT_FILE'] == '/etc/ease/ca-bundle.crt'
     assert svcs['zitadel-login']['image'] == 'ghcr.io/zitadel/zitadel-login:latest'
     assert svcs['zitadel-login']['environment']['CUSTOM_REQUEST_HEADERS'] == 'Host:auth.dev.ease-ai.de'
     assert 'mailpit' in svcs and 'mailpit_data' in stack['compose']['volumes']
@@ -200,7 +202,8 @@ def test_ops_render_stack_deploy_and_worm_restore(tmp_path):
     assert 'handle /ui/v2/login*' in stack['caddyfile'] and 'reverse_proxy zitadel-login:3000' in stack['caddyfile']
     assert 'reverse_proxy pypi-proxy:8080' in stack['caddyfile'] and 'header_up -Authorization' in stack['caddyfile']
     assert 'on_demand_tls' not in stack['caddyfile'] and 'sign_s3_request' in stack['pypi_proxy']
-    assert 'mailpit' not in render_stack(ws, env='prod')['compose']['services']
+    prod_svcs = render_stack(ws, env='prod')['compose']['services']
+    assert 'mailpit' not in prod_svcs and 'SSL_CERT_FILE' not in (prod_svcs['zitadel'].get('environment') or {})
 
     (ws / 'kanzlei-website' / 'ease').mkdir(parents=True)
     (ws / 'kanzlei-website' / 'ease' / 'product.yaml').write_text('id: kanzlei\nhostname: kanzlei.ease-ai.de\nweb:\n  port: 8000\n')
@@ -392,6 +395,7 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert '10.24.0.200:5432/ease_mail_relay' in (app_d / 'secrets' / 'dev' / 'ease-mail-relay-migrate.env').read_text()
     assert 'ZITADEL_FIRSTINSTANCE_LOGINCLIENTPATPATH=/zitadel-init/login-client.pat' in (app_d / 'secrets' / 'dev' / 'zitadel.env').read_text()
     assert 'ensure_login_client_pat' in (app_d / 'bootstrap_zitadel.py').read_text()
+    assert 'ensure_smtp' in (app_d / 'bootstrap_zitadel.py').read_text() and '/admin/v1/smtp' in (app_d / 'bootstrap_zitadel.py').read_text()
     assert 'steuer_privacy:' in (app_d / 'secrets' / 'dev' / 'steuer-worker-encrypted-documents.env').read_text()
     prod_out = prepare_remote_bootstrap(ws, tmp_path / 'bundle-prod', env='prod', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
     assert 'EASE_EMAIL_PROVIDER=lettermint' in (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'steuer.env').read_text()

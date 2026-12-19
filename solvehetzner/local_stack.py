@@ -290,9 +290,29 @@ def ensure_login_client_pat(pat):
     tok = api(pat, 'POST', f'/management/v1/users/{uid}/pats', {'expirationDate': '2035-01-01T00:00:00Z'})['token']
     LOGIN_PAT_FILE.write_text(tok + '\n')
 
+def ensure_smtp(pat):
+    host, user, pw = os.environ.get('ZITADEL_SMTP_HOST', ''), os.environ.get('ZITADEL_SMTP_USER', ''), os.environ.get('ZITADEL_SMTP_PASSWORD', '')
+    sender = os.environ.get('ZITADEL_SMTP_SENDER') or f"noreply@{HOST.removeprefix('auth.')}"
+    tls = os.environ.get('ZITADEL_SMTP_TLS', 'true').lower() != 'false'
+    mp_env = ENV_DIR / 'mailpit.env'
+    if not host and mp_env.is_file():
+        for ln in mp_env.read_text().splitlines():
+            if ln.startswith('MP_SMTP_AUTH=') and ':' in ln:
+                user, pw = ln.split('=', 1)[1].split(':', 1)
+                host = 'mailpit:1025'
+                break
+    if not host: return
+    cfgs = api(pat, 'POST', '/admin/v1/smtp/_search', {}).get('result') or []
+    match = next((c for c in cfgs if c.get('host') == host), None)
+    sid = match['id'] if match else api(pat, 'POST', '/admin/v1/smtp', {
+        'senderAddress': sender, 'senderName': os.environ.get('ZITADEL_SMTP_SENDER_NAME', 'EASE-AI'),
+        'tls': tls, 'host': host, 'user': user, 'password': pw, 'description': 'EASE Bootstrap SMTP'})['id']
+    if not match or match.get('state') != 'SMTP_CONFIG_ACTIVE': api(pat, 'POST', f'/admin/v1/smtp/{sid}/_activate', {})
+
 def main():
     pat = wait_pat()
     ensure_login_client_pat(pat)
+    ensure_smtp(pat)
     cfg = json.loads(CFG_PATH.read_text())
     projs = api(pat, 'POST', '/management/v1/projects/_search', {'queries': [{'nameQuery': {'name': 'ease', 'method': 'TEXT_QUERY_METHOD_EQUALS'}}]}).get('result') or []
     proj_id = projs[0]['id'] if projs else api(pat, 'POST', '/management/v1/projects', {'name': 'ease', 'projectRoleAssertion': True})['id']
