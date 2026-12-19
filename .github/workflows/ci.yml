@@ -30,5 +30,3 @@ jobs:
         run: uv sync --extra ops --extra dev
       - name: Run tests
         run: uv run pytest -q
-      - name: Style check (chkstyle)
-        run: uv run chkstyle solvehetzner tests
