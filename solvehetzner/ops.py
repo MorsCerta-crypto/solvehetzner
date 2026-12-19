@@ -17,9 +17,21 @@ _BACKUP_MAGIC, _BACKUP_CHUNK = b'EASEBKP1', 4 * 1024 * 1024
 _DEFAULT_WHEELHOUSE_URL = 'http://host.docker.internal:18088/simple/'
 _LOCAL_CA_PATH = '/etc/ease/ca-bundle.crt'
 _DEV_MAILPIT_CA_PATH = '/etc/ease/mailpit-ca.crt'
-_ALLOY_CFG = r"""discovery.docker "containers" { host = "unix:///var/run/docker.sock" }
-loki.source.docker "ease" { host = "unix:///var/run/docker.sock" targets = discovery.docker.containers.targets forward_to = [loki.write.hetzner.receiver] }
-loki.write "hetzner" { endpoint { url = env("HETZNER_LOKI_PUSH_URL") } }
+_ALLOY_CFG = r"""discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+loki.source.docker "ease" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.docker.containers.targets
+  forward_to = [loki.write.hetzner.receiver]
+}
+
+loki.write "hetzner" {
+  endpoint {
+    url = sys.env("HETZNER_LOKI_PUSH_URL")
+  }
+}
 """
 
 def _image_env_var(product:str)->str: return f"EASE_IMAGE_{re.sub(r'[^A-Za-z0-9]+', '_', product).upper()}"
