@@ -363,7 +363,7 @@ def deploy(product:str, digest:str, *, previous_digest:str=None, env:str='dev', 
         _run(['docker', 'compose', 'up', '-d', '--no-deps', '--force-recreate', product], {img_var: previous_digest})
     _run(['docker', 'pull', digest])
     if migration_cmd: _run(['docker', 'run', '--rm', '--env-file', f'./secrets/{env}/{product}-migrate.env', digest] + list(migration_cmd))
-    _run(['docker', 'compose', 'up', '-d', '--no-deps', product], {img_var: digest})
+    _run(['docker', 'compose', 'up', '-d', '--wait', '--no-deps', product], {img_var: digest})
     if (health_url or rsc_url) and not dry_run:
         hc = http_client or httpx.Client(timeout=10.0)
         try: _verify_and_activate(hc, product, digest, env, health_url, rsc_url, service_token, _rollback)

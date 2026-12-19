@@ -158,6 +158,13 @@ def render_init_db_sql(products:list[dict], creds:dict)->str:
             lines.append(f'GRANT USAGE ON SCHEMA public TO {_sql_ident(role)};')
             lines.append(f'ALTER DEFAULT PRIVILEGES FOR ROLE {_sql_ident(owner)} IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {_sql_ident(role)};')
             lines.append(f'ALTER DEFAULT PRIVILEGES FOR ROLE {_sql_ident(owner)} IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO {_sql_ident(role)};')
+        if db_name == 'ease_docs':
+            for grp in ('ease_system', 'ease_runtime', 'ease_worker'):
+                lines.append(f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{grp}') THEN CREATE ROLE {grp} NOLOGIN NOSUPERUSER NOBYPASSRLS; END IF; END $$;")
+            lines.extend(['GRANT ease_runtime TO ease_worker;', f'GRANT ease_system TO {_sql_ident(owner)};',
+                'GRANT ease_runtime TO docs_runtime;', 'GRANT ease_worker TO docs_worker;',
+                'CREATE SCHEMA IF NOT EXISTS ease;', 'GRANT USAGE, CREATE ON SCHEMA public TO ease_system WITH GRANT OPTION;',
+                'GRANT USAGE, CREATE ON SCHEMA ease TO ease_system WITH GRANT OPTION;', 'GRANT USAGE ON SCHEMA ease TO ease_runtime;'])
     return '\n'.join(lines) + '\n'
 
 def ensure_local_buckets(bucket_names:list[str], *, endpoint_url:str, access_key:str, secret_key:str,
