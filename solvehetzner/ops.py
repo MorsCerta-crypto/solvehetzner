@@ -16,6 +16,7 @@ _WORM_ENDPOINT = S3_ENDPOINTS['nbg1']
 _BACKUP_MAGIC, _BACKUP_CHUNK = b'EASEBKP1', 4 * 1024 * 1024
 _DEFAULT_WHEELHOUSE_URL = 'http://host.docker.internal:18088/simple/'
 _LOCAL_CA_PATH = '/etc/ease/ca-bundle.crt'
+_DEV_MAILPIT_CA_PATH = '/etc/ease/mailpit-ca.crt'
 _ALLOY_CFG = r"""discovery.docker "containers" { host = "unix:///var/run/docker.sock" }
 loki.source.docker "ease" { host = "unix:///var/run/docker.sock" targets = discovery.docker.containers.targets forward_to = [loki.write.hetzner.receiver] }
 loki.write "hetzner" { endpoint { url = env("HETZNER_LOKI_PUSH_URL") } }
@@ -80,6 +81,21 @@ def _apply_local_ca(svc:dict)->dict:
     svc['volumes'] = list(svc.get('volumes') or []) + ca['volumes']
     return svc
 
+def _apply_dev_mailpit_ca(svc:dict)->dict:
+    svc['volumes'] = list(svc.get('volumes') or []) + [f'./certs/root.crt:{_DEV_MAILPIT_CA_PATH}:ro']
+    return svc
+
+def _mailpit_svc(env_dir:str)->dict:
+    return dict(image='axllent/mailpit:latest', restart='unless-stopped', ports=['127.0.0.1:18025:8025'],
+        env_file=[f'{env_dir}/mailpit.env'], volumes=['mailpit_data:/data', './certs:/certs:ro'], networks=['ease-internal'],
+        healthcheck=dict(test=['CMD', '/mailpit', 'readyz'], interval='5s', timeout='3s', retries=30))
+
+def _zitadel_login_svc(auth_host:str)->dict:
+    env = dict(ZITADEL_API_URL='http://zitadel:8080', NEXT_PUBLIC_BASE_PATH='/ui/v2/login',
+        ZITADEL_SERVICE_USER_TOKEN_FILE='/zitadel-init/login-client.pat', CUSTOM_REQUEST_HEADERS=f'Host:{auth_host}')
+    return dict(image='ghcr.io/zitadel/zitadel-login:latest', restart='unless-stopped', environment=env,
+        volumes=['./zitadel:/zitadel-init:ro'], networks=['ease-internal'], depends_on={'zitadel': dict(condition='service_healthy')})
+
 def _local_backing_services(ws:Path, env_dir:str, wh_url:str, auth_host:str, core_img:str)->tuple[dict, dict]:
     svcs = {'postgres': dict(image='postgres:17', restart='unless-stopped', env_file=[f'{env_dir}/postgres.env'],
         ports=['127.0.0.1:55432:5432'], volumes=['postgres_data:/var/lib/postgresql/data'], networks=['ease-internal'],
@@ -87,9 +103,7 @@ def _local_backing_services(ws:Path, env_dir:str, wh_url:str, auth_host:str, cor
     svcs['s3'] = dict(image='chrislusf/seaweedfs:4.48', restart='unless-stopped', command=['mini', '-dir=/data', '-s3.config=/config/s3.json'],
         ports=['127.0.0.1:18333:8333'], volumes=['s3_data:/data', './s3.json:/config/s3.json:ro'], networks=['ease-internal'],
         healthcheck=dict(test=['CMD-SHELL', 'wget -S --spider http://127.0.0.1:8333/ 2>&1 | grep -q HTTP/'], interval='5s', timeout='3s', retries=30))
-    svcs['mailpit'] = dict(image='axllent/mailpit:latest', restart='unless-stopped', ports=['127.0.0.1:18025:8025'],
-        env_file=[f'{env_dir}/mailpit.env'], volumes=['mailpit_data:/data', './certs:/certs:ro'], networks=['ease-internal'],
-        healthcheck=dict(test=['CMD', '/mailpit', 'readyz'], interval='5s', timeout='3s', retries=30))
+    svcs['mailpit'] = _mailpit_svc(env_dir)
     svcs['greenmail'] = dict(image='greenmail/standalone:2.1.3', restart='unless-stopped',
         ports=['127.0.0.1:13025:3025', '127.0.0.1:13993:3993'], env_file=[f'{env_dir}/greenmail.env'],
         volumes=['./certs/greenmail.p12:/home/greenmail/test.p12:ro'], networks=['ease-internal'])
@@ -104,6 +118,7 @@ def _local_backing_services(ws:Path, env_dir:str, wh_url:str, auth_host:str, cor
         volumes=['./zitadel:/zitadel-init'], networks=['ease-internal'],
         depends_on={'bootstrap-db': dict(condition='service_completed_successfully')},
         healthcheck=dict(test=['CMD', '/app/zitadel', 'ready'], interval='5s', timeout='5s', start_period='20s', retries=40))
+    svcs['zitadel-login'] = _zitadel_login_svc(auth_host)
     svcs['bootstrap-zitadel'] = _apply_local_ca(dict(image='python:3.13-slim', restart='no',
         command=['python', '/bootstrap/bootstrap_zitadel.py'], env_file=[f'{env_dir}/bootstrap-zitadel.env'],
         volumes=['./bootstrap:/bootstrap:ro', './zitadel:/zitadel-init:ro', './env:/state/env', './live-config.json:/state/live-config.json'],
@@ -131,7 +146,7 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
     tls_line = '  tls /certs/leaf.pem /certs/leaf.key\n' if is_local else ''
     blocks = []
     if has_kanzlei and not is_local: blocks.append('{\n  on_demand_tls {\n    ask http://kanzlei:8000/internal/caddy/allow\n  }\n}')
-    blocks.append(f'{auth_host} {{\n{tls_line}  reverse_proxy h2c://zitadel:8080\n}}')
+    blocks.append(f'{auth_host} {{\n{tls_line}  handle /ui/v2/login* {{\n    reverse_proxy zitadel-login:3000\n  }}\n  handle {{\n    reverse_proxy h2c://zitadel:8080\n  }}\n}}')
     if is_local:
         blocks.append(f'{_env_host(f"mail.{domain}", env)} {{\n{tls_line}  reverse_proxy mailpit:8025\n}}')
         blocks.append(f'{_env_host(f"s3.{domain}", env)} {{\n{tls_line}  reverse_proxy s3:8333\n}}')
@@ -143,8 +158,8 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
         else: blocks.append('https:// {\n  tls {\n    on_demand\n  }\n  reverse_proxy kanzlei:8000\n}')
     return '\n\n'.join(blocks) + '\n'
 
-def _product_deps(p:dict, is_local:bool, has_core:bool, has_lg:bool)->dict:
-    pid, is_core = p['id'], p['id'] == 'core'
+def _product_deps(p:dict, env:str, has_core:bool, has_lg:bool)->dict:
+    pid, is_core, is_local = p['id'], p['id'] == 'core', env == 'local'
     if is_local:
         if is_core:
             deps = {'bootstrap-zitadel': dict(condition='service_completed_successfully'), 'postgres': dict(condition='service_healthy'),
@@ -155,12 +170,13 @@ def _product_deps(p:dict, is_local:bool, has_core:bool, has_lg:bool)->dict:
             if has_core: deps['core'] = dict(condition='service_healthy')
     else:
         deps = {'zitadel': dict(condition='service_healthy')} if is_core else ({'core': dict(condition='service_healthy')} if has_core else {})
+        if env == 'dev' and is_core: deps['mailpit'] = dict(condition='service_healthy')
     if p['uses_clamav']: deps['clamav'] = dict(condition='service_healthy')
     if pid == 'legal' and has_lg: deps['legal-graph'] = dict(condition='service_started')
     return deps
 
-def _render_worker_services(p:dict, img:str, env_dir:str, is_local:bool)->dict:
-    pid, is_core, svcs = p['id'], p['id'] == 'core', {}
+def _render_worker_services(p:dict, img:str, env_dir:str, env:str)->dict:
+    pid, is_core, is_local, svcs = p['id'], p['id'] == 'core', env == 'local', {}
     whc = dict(test=['CMD-SHELL', 'kill -0 1'], interval='10s', timeout='3s', retries=3)
     for w in p['workers']:
         if not (w.get('id') and w.get('command')): continue
@@ -171,11 +187,12 @@ def _render_worker_services(p:dict, img:str, env_dir:str, is_local:bool)->dict:
         if is_local:
             if not is_core: wsvc['profiles'] = [pid, 'all']
             _apply_local_ca(wsvc)
+        elif env == 'dev': _apply_dev_mailpit_ca(wsvc)
         svcs[f"{pid}-{w['id']}"] = wsvc
-    if is_core:
+    if is_core and 'core-monitor' not in svcs:
         mon = dict(image=img, restart='unless-stopped', command=['ease-core-monitor'], env_file=[f'{env_dir}/core-worker.env'],
             networks=['ease-internal'], healthcheck=dict(whc), depends_on={'core': dict(condition='service_healthy')})
-        svcs['core-monitor'] = _apply_local_ca(mon) if is_local else mon
+        svcs['core-monitor'] = _apply_local_ca(mon) if is_local else (_apply_dev_mailpit_ca(mon) if env == 'dev' else mon)
     return svcs
 
 def _render_product_services(p:dict, *, env:str, is_local:bool, env_dir:str, registry:str, wh_url:str, has_core:bool, has_lg:bool)->tuple[dict, tuple]:
@@ -183,7 +200,7 @@ def _render_product_services(p:dict, *, env:str, is_local:bool, env_dir:str, reg
     host, port, hpath = _env_host(p['hostname'], env), p['port'], p['health_path']
     default_img = web.get('image') or f'{registry}/{pid}:latest'
     img = f'ease-local/{pid}:latest' if is_local else f'${{{_image_env_var(pid)}:-{default_img}}}'
-    deps, svcs = _product_deps(p, is_local, has_core, has_lg), {}
+    deps, svcs = _product_deps(p, env, has_core, has_lg), {}
     if is_local and db.get('migration_command'):
         mdeps = {'bootstrap-db': dict(condition='service_completed_successfully')}
         if is_core: mdeps['bootstrap-zitadel'] = dict(condition='service_completed_successfully')
@@ -203,12 +220,14 @@ def _render_product_services(p:dict, *, env:str, is_local:bool, env_dir:str, reg
             svc['build'] = _local_build(p['repo_dir'], p['dockerfile'], wh_url)
             svc['extra_hosts'] = ['host.docker.internal:host-gateway']
         _apply_local_ca(svc)
+    elif env == 'dev': _apply_dev_mailpit_ca(svc)
     svcs[pid] = svc
-    svcs.update(_render_worker_services(p, img, env_dir, is_local))
+    svcs.update(_render_worker_services(p, img, env_dir, env))
     return svcs, (host, pid, port)
 
-def _render_infra_services(ws:Path, *, is_local:bool, env_dir:str, registry:str, wh_url:str, auth_host:str,
+def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_url:str, auth_host:str,
     domain:str, clamav_pids:list, has_lg:bool)->tuple[dict, dict, list]:
+    is_local = env == 'local'
     caddy_vols = ['./Caddyfile:/etc/caddy/Caddyfile:ro', 'caddy_data:/data', 'caddy_config:/config'] + (['./certs:/certs:ro'] if is_local else [])
     caddy_aliases = [auth_host, _env_host(f'mail.{domain}', 'local'), _env_host(f's3.{domain}', 'local')] if is_local else []
     caddy = dict(image='caddy:2-alpine', restart='unless-stopped', ports=['127.0.0.1:80:80', '127.0.0.1:443:443'] if is_local else ['80:80', '443:443'],
@@ -218,9 +237,9 @@ def _render_infra_services(ws:Path, *, is_local:bool, env_dir:str, registry:str,
         volumes=['clamav_db:/var/lib/clamav'], networks=['ease-internal'],
         healthcheck=dict(test=['CMD', 'clamdscan', '--ping', '3'], interval='10s', timeout='10s', start_period='180s', retries=30))
     if is_local: clamav['profiles'] = sorted(set(clamav_pids) | {'clamav', 'all'})
-    relay_img = 'ease-local/ease-mail-relay:latest' if is_local else f'{registry}/ease-mail-relay:latest'
+    relay_img = 'ease-local/ease-mail-relay:latest' if is_local else f'${{{_image_env_var("ease-mail-relay")}:-{registry}/ease-mail-relay:latest}}'
     relay = dict(image=relay_img, restart='unless-stopped', command=['sync', '--loop', '--interval', '10' if is_local else '60'],
-        env_file=[f'{env_dir}/mail-relay.env'], networks=['ease-internal'],
+        env_file=[f'{env_dir}/mail-relay.env'], volumes=['./mail-relay.toml:/etc/ease/mail-relay.toml:ro'], networks=['ease-internal'],
         healthcheck=dict(test=['CMD', 'ease-mail-relay', 'healthcheck'], interval='15s', timeout='5s', retries=3))
     if is_local:
         df = _find_dockerfile(ws / 'ease-mail-relay')
@@ -229,7 +248,6 @@ def _render_infra_services(ws:Path, *, is_local:bool, env_dir:str, registry:str,
             relay['extra_hosts'] = ['host.docker.internal:host-gateway']
         relay['depends_on'] = {'bootstrap-core': dict(condition='service_completed_successfully'),
             'mail-relay-migrate': dict(condition='service_completed_successfully'), 'greenmail': dict(condition='service_started')}
-        relay['volumes'] = ['./mail-relay.toml:/etc/ease/mail-relay.toml:ro']
         _apply_local_ca(relay)
     alloy = dict(image='grafana/alloy:latest', restart='unless-stopped', profiles=['obs', 'all'],
         volumes=['./config.alloy:/etc/alloy/config.alloy:ro', '/var/run/docker.sock:/var/run/docker.sock:ro'],
@@ -258,6 +276,10 @@ def _render_infra_services(ws:Path, *, is_local:bool, env_dir:str, registry:str,
             command=['start-from-init', '--masterkeyFromEnv', '--tlsMode', 'external'],
             env_file=[f'{env_dir}/zitadel.env'], volumes=['./zitadel:/zitadel-init'], networks=['ease-internal'],
             healthcheck=dict(test=['CMD', '/app/zitadel', 'ready'], interval='5s', timeout='5s', start_period='20s', retries=40))
+        services['zitadel-login'] = _zitadel_login_svc(auth_host)
+        if env == 'dev':
+            services['mailpit'] = _mailpit_svc(env_dir)
+            volumes['mailpit_data'] = {}
     if has_lg:
         lg_img = 'ease-local/legal-graph:latest' if is_local else f'${{{_image_env_var("legal-graph")}:-{registry}/legal-graph:latest}}'
         lg = dict(image=lg_img, restart='unless-stopped', env_file=[f'{env_dir}/legal-graph.env'], networks=['ease-internal'])
@@ -280,7 +302,7 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
     rendered = [p['id'] for p in products]
     has_core, has_kanzlei = 'core' in rendered, 'kanzlei' in rendered
     has_lg = 'legal' in rendered and _find_dockerfile(ws / 'legal-graph') is not None
-    services, volumes, caddy_aliases = _render_infra_services(ws, is_local=is_local, env_dir=env_dir, registry=registry,
+    services, volumes, caddy_aliases = _render_infra_services(ws, env=env, env_dir=env_dir, registry=registry,
         wh_url=wh_url, auth_host=auth_host, domain=domain, clamav_pids=[p['id'] for p in products if p['uses_clamav']], has_lg=has_lg)
     routes = []
     for p in products:
@@ -307,18 +329,33 @@ def _verify_and_activate(hc, product:str, digest:str, env:str, health_url:str, r
         payload = dict(product_id=product, revision=digest, ready=True, access='enabled', runtime='running')
         hc.post(f"{rsc_url.rstrip('/')}/v1/deployments/activate", json=payload, headers=hdrs).raise_for_status()
 
+def _persist_env_var(path:Path, key:str, val:str):
+    lines = path.read_text().splitlines() if path.is_file() else []
+    out, found = [], False
+    for ln in lines:
+        if '=' in ln and not ln.lstrip().startswith('#') and ln.split('=', 1)[0] == key:
+            out.append(f'{key}={val}')
+            found = True
+        else: out.append(ln)
+    if not found: out.append(f'{key}={val}')
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    tmp.write_text('\n'.join(out) + '\n')
+    os.replace(tmp, path)
+
+def _run_deploy_cmd(cmd:list[str], extra_env:dict, steps:list[str], *, dry_run:bool, runner):
+    prefix = ' '.join(f'{k}={v}' for k, v in (extra_env or {}).items())
+    steps.append(f'{prefix} ' + ' '.join(cmd) if prefix else ' '.join(cmd))
+    if dry_run: return
+    if runner: runner(cmd, extra_env)
+    else: subprocess.run(cmd, check=True, env={**os.environ, **extra_env} if extra_env else None)
+
 def deploy(product:str, digest:str, *, previous_digest:str=None, env:str='dev', migration_cmd:list[str]=None, health_url:str=None,
-    rsc_url:str=None, service_token:str=None, runner=None, http_client=None, dry_run:bool=False)->dict:
+    rsc_url:str=None, service_token:str=None, env_file:str|Path=None, runner=None, http_client=None, dry_run:bool=False)->dict:
     "Deploy a digest-pinned image on Hetzner Cloud servers with migration, /health/ready verification, rollback, and rsc activation."
     if not _DIGEST_RE.search(digest): raise ValueError(f'Image must be @sha256-digest pinned: {digest}')
     if previous_digest and not _DIGEST_RE.search(previous_digest): raise ValueError(f'previous_digest must be @sha256-pinned: {previous_digest}')
     img_var, steps, rolled_back = _image_env_var(product), [], False
-    def _run(cmd:list[str], extra_env:dict=None):
-        prefix = ' '.join(f'{k}={v}' for k, v in (extra_env or {}).items())
-        steps.append(f'{prefix} ' + ' '.join(cmd) if prefix else ' '.join(cmd))
-        if not dry_run:
-            if runner: runner(cmd, extra_env)
-            else: subprocess.run(cmd, check=True, env={**os.environ, **extra_env} if extra_env else None)
+    def _run(cmd:list[str], extra_env:dict=None): _run_deploy_cmd(cmd, extra_env, steps, dry_run=dry_run, runner=runner)
     def _rollback():
         nonlocal rolled_back
         if not previous_digest: raise RuntimeError('Healthcheck failed; cannot rollback without previous_digest.')
@@ -332,6 +369,8 @@ def deploy(product:str, digest:str, *, previous_digest:str=None, env:str='dev', 
         try: _verify_and_activate(hc, product, digest, env, health_url, rsc_url, service_token, _rollback)
         finally:
             if http_client is None: hc.close()
+    if not dry_run and (env_file is not None or runner is None):
+        _persist_env_var(Path(env_file) if env_file is not None else Path('.env'), img_var, digest)
     return dict(product=product, env=env, digest=digest, dry_run=dry_run, rolled_back=rolled_back, steps=steps)
 
 def _decode_key(key:str|bytes)->bytes:

@@ -190,8 +190,17 @@ def test_ops_render_stack_deploy_and_worm_restore(tmp_path):
     assert svcs['caddy']['env_file'] == ['./secrets/dev/caddy.env']
     assert svcs['pypi-proxy']['env_file'] == ['./secrets/dev/pypi-proxy.env']
     assert '--tlsMode' in svcs['zitadel']['command'] and 'start-from-init' in svcs['zitadel']['command']
+    assert svcs['zitadel-login']['image'] == 'ghcr.io/zitadel/zitadel-login:latest'
+    assert svcs['zitadel-login']['environment']['CUSTOM_REQUEST_HEADERS'] == 'Host:auth.dev.ease-ai.de'
+    assert 'mailpit' in svcs and 'mailpit_data' in stack['compose']['volumes']
+    assert './certs/root.crt:/etc/ease/mailpit-ca.crt:ro' in svcs['legal']['volumes']
+    assert './certs/root.crt:/etc/ease/mailpit-ca.crt:ro' in svcs['legal-fast']['volumes']
+    assert svcs['ease-mail-relay']['image'].startswith('${EASE_IMAGE_EASE_MAIL_RELAY:-ghcr.io/morscerta-crypto/')
+    assert './mail-relay.toml:/etc/ease/mail-relay.toml:ro' in svcs['ease-mail-relay']['volumes']
+    assert 'handle /ui/v2/login*' in stack['caddyfile'] and 'reverse_proxy zitadel-login:3000' in stack['caddyfile']
     assert 'reverse_proxy pypi-proxy:8080' in stack['caddyfile'] and 'header_up -Authorization' in stack['caddyfile']
     assert 'on_demand_tls' not in stack['caddyfile'] and 'sign_s3_request' in stack['pypi_proxy']
+    assert 'mailpit' not in render_stack(ws, env='prod')['compose']['services']
 
     (ws / 'kanzlei-website' / 'ease').mkdir(parents=True)
     (ws / 'kanzlei-website' / 'ease' / 'product.yaml').write_text('id: kanzlei\nhostname: kanzlei.ease-ai.de\nweb:\n  port: 8000\n')
@@ -200,19 +209,24 @@ def test_ops_render_stack_deploy_and_worm_restore(tmp_path):
 
     prev = 'ghcr.io/morscerta-crypto/legal@sha256:' + '0' * 64
     digest = 'ghcr.io/morscerta-crypto/legal@sha256:' + 'a' * 64
-    calls = []
+    calls, deploy_env = [], tmp_path / '.env'
+    deploy_env.write_text('# pinned images\nEASE_IMAGE_OTHER=keep\nEASE_IMAGE_LEGAL=' + prev + '\n')
     with pytest.raises(ValueError): deploy('legal', 'ghcr.io/morscerta-crypto/legal:latest')
     with respx.mock(assert_all_called=False) as rs:
         rs.get('https://legal.dev.ease-ai.de/health/ready').mock(return_value=httpx.Response(503))
         with pytest.raises(RuntimeError):
-            deploy('legal', digest, previous_digest=prev, health_url='https://legal.dev.ease-ai.de/health/ready', runner=lambda c, e: calls.append((c, e)))
+            deploy('legal', digest, previous_digest=prev, health_url='https://legal.dev.ease-ai.de/health/ready',
+                env_file=deploy_env, runner=lambda c, e: calls.append((c, e)))
         assert calls[1][1] == {'EASE_IMAGE_LEGAL': digest} and calls[2][1] == {'EASE_IMAGE_LEGAL': prev}
+        assert f'EASE_IMAGE_LEGAL={prev}' in deploy_env.read_text()
     with respx.mock(assert_all_called=False) as rs:
         rs.get('https://legal.dev.ease-ai.de/health/ready').mock(return_value=httpx.Response(200))
         act = rs.post('https://core.dev.ease-ai.de/v1/deployments/activate').mock(return_value=httpx.Response(200, json=dict(ok=True)))
         deploy('legal', digest, health_url='https://legal.dev.ease-ai.de/health/ready',
-            rsc_url='https://core.dev.ease-ai.de', service_token='svc-tok', runner=lambda c, e: calls.append((c, e)))
+            rsc_url='https://core.dev.ease-ai.de', service_token='svc-tok', env_file=deploy_env, runner=lambda c, e: calls.append((c, e)))
         assert json.loads(act.calls[0].request.content)['revision'] == digest
+        env_txt = deploy_env.read_text()
+        assert f'EASE_IMAGE_LEGAL={digest}' in env_txt and 'EASE_IMAGE_OTHER=keep' in env_txt and '# pinned images' in env_txt
 
     key, raw_dump, s3 = os.urandom(32), b'PGDMP-mandant-geheim-payload-203-stgb' * 16, _FakeS3()
     key_b64 = base64.urlsafe_b64encode(key).decode('ascii')
@@ -372,7 +386,16 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     st_env = (app_d / 'secrets' / 'dev' / 'steuer.env').read_text()
     assert 'EASE_PUBLIC_BASE_URL=https://steuer.dev.ease-ai.de' in st_env and '10.24.0.200:5432/ease_steuer' in st_env
     assert 'OIDC_CLIENT_ID=' in st_env and 'S3_BUCKET=ease-dev-steuer' in st_env
+    assert 'EASE_EMAIL_PROVIDER=smtp' in st_env and 'EASE_SMTP_HOST=mailpit' in st_env and 'EASE_SMTP_CA_FILE=/etc/ease/mailpit-ca.crt' in st_env
+    assert (app_d / 'certs' / 'root.crt').is_file() and (app_d / 'secrets' / 'dev' / 'mailpit.env').is_file()
+    assert (app_d / 'mail-relay.toml').read_text() == 'version = 1\nmailboxes = []\n'
+    assert '10.24.0.200:5432/ease_mail_relay' in (app_d / 'secrets' / 'dev' / 'ease-mail-relay-migrate.env').read_text()
+    assert 'ZITADEL_FIRSTINSTANCE_LOGINCLIENTPATPATH=/zitadel-init/login-client.pat' in (app_d / 'secrets' / 'dev' / 'zitadel.env').read_text()
+    assert 'ensure_login_client_pat' in (app_d / 'bootstrap_zitadel.py').read_text()
     assert 'steuer_privacy:' in (app_d / 'secrets' / 'dev' / 'steuer-worker-encrypted-documents.env').read_text()
+    prod_out = prepare_remote_bootstrap(ws, tmp_path / 'bundle-prod', env='prod', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
+    assert 'EASE_EMAIL_PROVIDER=lettermint' in (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'steuer.env').read_text()
+    assert not (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'mailpit.env').exists() and prod_out['env'] == 'prod'
     db_comp = (db_d / 'compose.yaml').read_text()
     assert 'image: postgres:17' in db_comp and 'pgvector' not in db_comp
     assert '10.24.0.200:5432:5432' in db_comp and 'CREATE ROLE "steuer_privacy"' in (db_d / 'init-db.sql').read_text()

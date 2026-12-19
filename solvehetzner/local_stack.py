@@ -7,7 +7,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import yaml
 from fastcore.script import call_parse
-from .ops import (_env_host, backup_worm, discover_products, normalize_pkg, render_stack, restore_drill_local)
+from .ops import (_DEV_MAILPIT_CA_PATH, _env_host, backup_worm, discover_products, normalize_pkg, render_stack, restore_drill_local)
 
 __all__ = ['totp_code', 'ensure_local_certs', 'build_wheelhouse_index', 'serve_wheelhouse', 'render_init_db_sql',
     'ensure_local_buckets', 'prepare_local_stack', 'prepare_remote_bootstrap', 'up_local_stack', 'run_local_backup_drill', 'main']
@@ -227,6 +227,7 @@ from urllib.request import Request, urlopen
 BASE = os.environ.get('ZITADEL_INTERNAL_URL', 'http://zitadel:8080').rstrip('/')
 HOST = os.environ['ZITADEL_EXTERNAL_HOST']
 PAT_FILE = Path(os.environ.get('ZITADEL_PAT_FILE', '/zitadel-init/admin.pat'))
+LOGIN_PAT_FILE = Path(os.environ.get('ZITADEL_LOGIN_PAT_FILE', str(PAT_FILE.with_name('login-client.pat'))))
 ENV_DIR = Path('/state/env')
 CFG_PATH = Path('/state/live-config.json')
 
@@ -271,8 +272,20 @@ def wait_pat():
         time.sleep(1)
     raise RuntimeError(f'Timed out waiting for Zitadel PAT at {PAT_FILE}')
 
+def ensure_login_client_pat(pat):
+    if LOGIN_PAT_FILE.is_file() and LOGIN_PAT_FILE.read_text().strip(): return
+    found = api(pat, 'POST', '/v2/users', {'queries': [{'userNameQuery': {'userName': 'login-client', 'method': 'TEXT_QUERY_METHOD_EQUALS'}}]}).get('result') or []
+    uid = found[0]['userId'] if found else api(pat, 'POST', '/management/v1/users/machine',
+        {'userName': 'login-client', 'name': 'EASE Login Client', 'accessTokenType': 'ACCESS_TOKEN_TYPE_BEARER'})['userId']
+    try: api(pat, 'POST', '/admin/v1/members', {'userId': uid, 'roles': ['IAM_LOGIN_CLIENT']})
+    except RuntimeError as exc:
+        if '-> 409:' not in str(exc): raise
+    tok = api(pat, 'POST', f'/management/v1/users/{uid}/pats', {'expirationDate': '2035-01-01T00:00:00Z'})['token']
+    LOGIN_PAT_FILE.write_text(tok + '\n')
+
 def main():
     pat = wait_pat()
+    ensure_login_client_pat(pat)
     cfg = json.loads(CFG_PATH.read_text())
     projs = api(pat, 'POST', '/management/v1/projects/_search', {'queries': [{'nameQuery': {'name': 'ease', 'method': 'TEXT_QUERY_METHOD_EQUALS'}}]}).get('result') or []
     proj_id = projs[0]['id'] if projs else api(pat, 'POST', '/management/v1/projects', {'name': 'ease', 'projectRoleAssertion': True})['id']
@@ -546,10 +559,12 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
         S3_ENDPOINT_URL=ep, EASE_S3_ENDPOINT=ep, S3_BUCKET=bucket, EASE_S3_BUCKET=bucket, EASE_STORAGE_BUCKET=bucket, S3_REGION='fsn1',
         AWS_DEFAULT_REGION='fsn1', AWS_ACCESS_KEY_ID=ak, AWS_SECRET_ACCESS_KEY=sk, EASE_CLAMAV_URL='tcp://clamav:3310', CLAMAV_HOST='clamav',
         CLAMAV_PORT='3310', EASE_SESSION_ENCRYPTION_KEY=creds['session_key'], PORT=str(p['port']))
-    if is_local:
+    if env in ('local', 'dev'):
+        mail_dom = f'local.{domain}' if is_local else f'dev.{domain}'
         common.update(EASE_SMTP_HOST='mailpit', EASE_SMTP_PORT='1025', EASE_SMTP_SECURITY='starttls', EASE_SMTP_USERNAME='ease',
-            EASE_SMTP_PASSWORD=creds['mailpit_password'], EASE_EMAIL_PROVIDER='smtp', EASE_EMAIL_SENDER=f'noreply@local.{domain}',
-            EASE_DEV_TEST_RECIPIENT=f'owner@local.{domain}')
+            EASE_SMTP_PASSWORD=creds['mailpit_password'], EASE_EMAIL_PROVIDER='smtp', EASE_EMAIL_SENDER=f'noreply@{mail_dom}',
+            EASE_DEV_TEST_RECIPIENT=f'owner@{mail_dom}')
+        if not is_local: common['EASE_SMTP_CA_FILE'] = _DEV_MAILPIT_CA_PATH
     else: common.update(EASE_EMAIL_PROVIDER='lettermint', EASE_EMAIL_SENDER=f'noreply@{domain}')
     if llm_mode == 'mock':
         common.update(MISTRAL_BASE_URL='http://llm-mock:8090/v1', MISTRAL_API_KEY='local-mock-token',
@@ -590,6 +605,10 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
         w_fname = f"{pid}-{w['environment_file_suffix']}.env" if w.get('environment_file_suffix') else f"{pid}-worker-{w['id']}.env"
         _write_env(env_dir / w_fname, w_env)
 
+def _mailpit_env(creds:dict)->dict:
+    return dict(MP_DATABASE='/data/mailpit.db', MP_SMTP_AUTH=f"ease:{creds['mailpit_password']}",
+        MP_SMTP_TLS_CERT='/certs/leaf.pem', MP_SMTP_TLS_KEY='/certs/leaf.key', MP_SMTP_REQUIRE_TLS='true')
+
 def _zitadel_env(auth_host:str, db_host:str, role_pws:dict, creds:dict, ssl_mode:str)->dict:
     return dict(ZITADEL_MASTERKEY=creds['zitadel_masterkey'], ZITADEL_DATABASE_POSTGRES_HOST=db_host,
         ZITADEL_DATABASE_POSTGRES_PORT='5432', ZITADEL_DATABASE_POSTGRES_DATABASE='zitadel',
@@ -598,7 +617,9 @@ def _zitadel_env(auth_host:str, db_host:str, role_pws:dict, creds:dict, ssl_mode
         ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD=creds['postgres_password'], ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_MODE=ssl_mode,
         ZITADEL_TLS_ENABLED='false', ZITADEL_EXTERNALDOMAIN=auth_host, ZITADEL_EXTERNALPORT='443', ZITADEL_EXTERNALSECURE='true',
         ZITADEL_FIRSTINSTANCE_ORG_MACHINE_MACHINE_USERNAME='ease-bootstrap', ZITADEL_FIRSTINSTANCE_ORG_MACHINE_MACHINE_NAME='EASE Bootstrap',
-        ZITADEL_FIRSTINSTANCE_ORG_MACHINE_PAT_EXPIRATIONDATE='2035-01-01T00:00:00Z', ZITADEL_FIRSTINSTANCE_PATPATH='/zitadel-init/admin.pat')
+        ZITADEL_FIRSTINSTANCE_ORG_MACHINE_PAT_EXPIRATIONDATE='2035-01-01T00:00:00Z', ZITADEL_FIRSTINSTANCE_PATPATH='/zitadel-init/admin.pat',
+        ZITADEL_FIRSTINSTANCE_LOGINCLIENTPATPATH='/zitadel-init/login-client.pat', ZITADEL_FIRSTINSTANCE_ORG_LOGINCLIENT_MACHINE_USERNAME='login-client',
+        ZITADEL_FIRSTINSTANCE_ORG_LOGINCLIENT_MACHINE_NAME='EASE Login Client', ZITADEL_FIRSTINSTANCE_ORG_LOGINCLIENT_PAT_EXPIRATIONDATE='2035-01-01T00:00:00Z')
 
 def prepare_local_stack(workspace:str|Path, *, state_dir:str|Path=None, product_ids:set[str]=None,
     domain:str='ease-ai.de', wheelhouse_url:str=None, llm_mode:str='mock')->dict:
@@ -630,9 +651,7 @@ def prepare_local_stack(workspace:str|Path, *, state_dir:str|Path=None, product_
     _write_env(env_dir / 'zitadel.env', _zitadel_env(auth_host, 'postgres', role_pws, creds, 'disable'))
     _write_env(env_dir / 'bootstrap-zitadel.env', dict(ZITADEL_INTERNAL_URL='http://zitadel:8080',
         ZITADEL_EXTERNAL_HOST=auth_host, ZITADEL_PAT_FILE='/zitadel-init/admin.pat'))
-    _write_env(env_dir / 'mailpit.env', dict(MP_DATABASE='/data/mailpit.db',
-        MP_SMTP_AUTH=f"ease:{creds['mailpit_password']}", MP_SMTP_TLS_CERT='/certs/leaf.pem',
-        MP_SMTP_TLS_KEY='/certs/leaf.key', MP_SMTP_REQUIRE_TLS='true'))
+    _write_env(env_dir / 'mailpit.env', _mailpit_env(creds))
     gm_user, gm_pw = 'legal-replies', creds['greenmail_password']
     gm_opts = f'-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users={gm_user}:{gm_pw}@local.{domain} -Dgreenmail.tls.keystore.file=/home/greenmail/test.p12 -Dgreenmail.tls.keystore.password={_GREENMAIL_P12_PW.decode()}'
     _write_env(env_dir / 'greenmail.env', dict(GREENMAIL_OPTS=gm_opts))
@@ -726,7 +745,7 @@ if [ -n "${SOPS_AGE_KEY_FILE:-}" ] && command -v sops >/dev/null 2>&1; then
   done
 fi
 docker compose up -d --wait caddy pypi-proxy
-if [ "${2:-}" = "--with-zitadel" ]; then docker compose up -d --wait zitadel; fi
+if [ "${2:-}" = "--with-zitadel" ]; then docker compose up -d --wait zitadel zitadel-login; fi
 """
 
 def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='dev', domain:str='ease-ai.de',
@@ -754,9 +773,14 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
     _write_env(env_dir / 'pypi-proxy.env', dict(PYPI_S3_BUCKET='ease-pypi', PYPI_S3_REGION='fsn1',
         PYPI_S3_ENDPOINT='https://fsn1.your-objectstorage.com', HETZNER_S3_ACCESS_KEY=ak, HETZNER_S3_SECRET_KEY=sk))
     _write_env(env_dir / 'zitadel.env', _zitadel_env(auth_host, db_host, role_pws, creds, 'prefer'))
+    if env == 'dev':
+        ensure_local_certs(app_dir / 'certs', ['mailpit'], domain=domain)
+        _write_env(env_dir / 'mailpit.env', _mailpit_env(creds))
+    relay_db = _pg_url('ease_mail_relay', role_pws['ease_mail_relay'], 'ease_mail_relay', host=db_host)
     _write_env(env_dir / 'mail-relay.env', dict(EASE_ENVIRONMENT=env, EASE_CORE_URL=core_url,
-        DATABASE_URL=_pg_url('ease_mail_relay', role_pws['ease_mail_relay'], 'ease_mail_relay', host=db_host),
-        EASE_MAIL_RELAY_CONFIG='/etc/ease/mail-relay.toml', LEGAL_EMAIL_WEBHOOK_SECRET=creds['mail_webhook_secret']))
+        DATABASE_URL=relay_db, EASE_MAIL_RELAY_CONFIG='/etc/ease/mail-relay.toml', LEGAL_EMAIL_WEBHOOK_SECRET=creds['mail_webhook_secret']))
+    _write_env(env_dir / 'ease-mail-relay-migrate.env', dict(EASE_ENVIRONMENT=env, DATABASE_URL=relay_db))
+    if not (app_dir / 'mail-relay.toml').is_file(): (app_dir / 'mail-relay.toml').write_text('version = 1\nmailboxes = []\n')
     if any(p['id'] == 'legal' for p in products):
         _write_env(env_dir / 'legal-graph.env', dict(EASE_ENVIRONMENT=env,
             DATABASE_URL=_pg_url('legal_graph', role_pws['legal_graph'], 'legal_graph', host=db_host)))
