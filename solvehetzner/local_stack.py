@@ -644,7 +644,7 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
 
 def _mailpit_env(creds:dict)->dict:
     return dict(MP_DATABASE='/data/mailpit.db', MP_SMTP_AUTH=f"ease:{creds['mailpit_password']}",
-        MP_SMTP_TLS_CERT='/certs/leaf.pem', MP_SMTP_TLS_KEY='/certs/leaf.key', MP_SMTP_REQUIRE_TLS='true')
+        MP_SMTP_TLS_CERT='/certs/leaf.pem', MP_SMTP_TLS_KEY='/certs/leaf.key', MP_SMTP_REQUIRE_STARTTLS='true')
 
 def _zitadel_env(auth_host:str, db_host:str, role_pws:dict, creds:dict, ssl_mode:str)->dict:
     return dict(ZITADEL_MASTERKEY=creds['zitadel_masterkey'], ZITADEL_DATABASE_POSTGRES_HOST=db_host,
