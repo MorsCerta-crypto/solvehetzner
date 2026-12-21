@@ -408,19 +408,34 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
 def test_legal_graph_roles_and_startup(tmp_path):
     ws = tmp_path / 'ws'
     (ws / 'legal-doc' / 'ease').mkdir(parents=True)
-    (ws / 'legal-doc' / 'ease' / 'product.yaml').write_text(_PRODUCT_YAML)
+    (ws / 'legal-doc' / 'ease' / 'product.yaml').write_text(_PRODUCT_YAML + 'database:\n  worker_role: legal_worker\n')
     (ws / 'legal-graph').mkdir(parents=True)
     (ws / 'legal-graph' / 'Dockerfile').write_text('FROM python:3.13-slim\nCMD ["legal-graph", "batch"]\n')
-    svcs = render_stack(ws, env='dev')['compose']['services']
+    stack = render_stack(ws, env='dev')
+    svcs, vols = stack['compose']['services'], stack['compose']['volumes']
     assert svcs['legal-graph-migrate']['command'] == ['legal-graph', 'migrate']
+    assert svcs['legal-graph']['command'] == ['legal-graph', 'batch', '--limit', '20']
+    assert svcs['legal-graph']['volumes'] == ['legal_graph_raw:/graph-raw'] and 'legal_graph_raw' in vols
     assert svcs['legal-graph']['depends_on'] == {'legal-graph-migrate': {'condition': 'service_completed_successfully'}}
     assert svcs['legal']['depends_on']['legal-graph-migrate'] == {'condition': 'service_completed_successfully'}
-    out = prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
+    sched = stack['schedules']['legal-graph-batch']
+    assert not sched['paused'] and 'OnCalendar=hourly' in sched['timer']
+    out = prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash',
+        s3_access_key='ak', s3_secret_key='sk', graph_s3_access_key='gak', graph_s3_secret_key='gsk')
     app_d, db_d = tmp_path / 'bundle' / 'app', tmp_path / 'bundle' / 'db'
     init_sql = (db_d / 'init-db.sql').read_text()
     for role in ('legal_graph', 'legal_graph_reader', 'legal_graph_importer'): assert f'CREATE ROLE "{role}"' in init_sql
     assert 'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "legal_graph_reader"' not in init_sql
     assert 'postgresql://legal_graph_reader:' in (app_d / 'secrets' / 'dev' / 'legal.env').read_text()
+    w_env = (app_d / 'secrets' / 'dev' / 'legal-worker-fast.env').read_text()
+    assert 'WORKER_DATABASE_URL=postgresql://legal_worker:' in w_env and 'EASE_WRITER_DATABASE_URL=postgresql://legal_worker:' in w_env
     assert 'LEGAL_GRAPH_MIGRATION_URL=postgresql://legal_graph:' in (app_d / 'secrets' / 'dev' / 'legal-graph-migrate.env').read_text()
-    assert 'LEGAL_GRAPH_IMPORT_URL=postgresql://legal_graph_importer:' in (app_d / 'secrets' / 'dev' / 'legal-graph.env').read_text()
-    assert out['env'] == 'dev'
+    lg_env = (app_d / 'secrets' / 'dev' / 'legal-graph.env').read_text()
+    assert 'LEGAL_GRAPH_IMPORT_URL=postgresql://legal_graph_importer:' in lg_env
+    assert 'LEGAL_GRAPH_RAW=/graph-raw' in lg_env and 'LEGAL_GRAPH_S3_BUCKET=ease-dev-legal-graph' in lg_env
+    assert 'LEGAL_GRAPH_DR_BUCKET=ease-dev-legal-graph-dr' in lg_env
+    assert 'AWS_ACCESS_KEY_ID=gak' in lg_env and 'AWS_SECRET_ACCESS_KEY=gsk' in lg_env and 'AWS_ACCESS_KEY_ID=ak' not in lg_env
+    assert (app_d / 'systemd' / 'legal-graph-batch.timer').is_file() and out['env'] == 'dev'
+    (ws / 'legal-doc' / 'ease' / 'product.yaml').write_text(_PRODUCT_YAML + 'lifecycle: {runtime: stopped}\n')
+    paused = render_stack(ws, env='dev', include_stopped=True)['schedules']['legal-graph-batch']
+    assert paused['paused'] and 'ConditionPathExists=/srv/ease/app/.legal-graph-batch.enabled' in paused['timer'] and 'OnCalendar=\n' in paused['timer']

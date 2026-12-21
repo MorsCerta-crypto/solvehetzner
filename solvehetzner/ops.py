@@ -297,8 +297,10 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
         lg_img = 'ease-local/legal-graph:latest' if is_local else f'${{{_image_env_var("legal-graph")}:-{registry}/legal-graph:latest}}'
         lg_mig = dict(image=lg_img, restart='no', command=['legal-graph', 'migrate'],
             env_file=[f'{env_dir}/legal-graph-migrate.env'], networks=['ease-internal'], healthcheck=dict(disable=True))
-        lg = dict(image=lg_img, restart='no', command=['legal-graph', 'batch'], env_file=[f'{env_dir}/legal-graph.env'],
-            networks=['ease-internal'], healthcheck=dict(disable=True), depends_on={'legal-graph-migrate': dict(condition='service_completed_successfully')})
+        lg = dict(image=lg_img, restart='no', command=['legal-graph', 'batch', '--limit', '20'], env_file=[f'{env_dir}/legal-graph.env'],
+            volumes=['legal_graph_raw:/graph-raw'], networks=['ease-internal'], healthcheck=dict(disable=True),
+            depends_on={'legal-graph-migrate': dict(condition='service_completed_successfully')})
+        volumes['legal_graph_raw'] = {}
         if is_local:
             lg_mig.update(extra_hosts=['host.docker.internal:host-gateway'], profiles=['legal', 'all'],
                 depends_on={'bootstrap-db': dict(condition='service_completed_successfully')})
@@ -310,6 +312,30 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
         services['legal-graph'] = lg
     return services, volumes, caddy_aliases
 
+def _render_legal_graph_schedule(paused:bool)->dict:
+    cond = '\nConditionPathExists=/srv/ease/app/.legal-graph-batch.enabled' if paused else ''
+    svc = f"""[Unit]
+Description=EASE Legal Graph bounded batch import
+After=docker.service
+Requires=docker.service{cond}
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/ease/app
+ExecStart=/usr/bin/docker compose run --rm --no-deps legal-graph
+"""
+    tmr = f"""[Unit]
+Description=Run EASE Legal Graph batch import periodically{cond}
+
+[Timer]
+OnCalendar={'hourly' if not paused else ''}
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+    return dict(paused=paused, service=svc, timer=tmr)
+
 def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/morscerta-crypto', domain:str='ease-ai.de',
     pypi_host:str='pypi.ease-ai.de', product_ids:set[str]=None, include_stopped:bool=None, wheelhouse_url:str=None)->dict:
     "Render Docker Compose, Caddyfile, and Grafana Alloy config from */ease/product.yaml for Hetzner or local Compose-Run."
@@ -320,7 +346,8 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
     products = discover_products(ws, product_ids=product_ids, include_stopped=include_stopped, always_include_core=is_local)
     rendered = [p['id'] for p in products]
     has_core, has_kanzlei = 'core' in rendered, 'kanzlei' in rendered
-    has_lg = 'legal' in rendered and _find_dockerfile(ws / 'legal-graph') is not None
+    legal_prod = next((p for p in products if p['id'] == 'legal'), None)
+    has_lg = legal_prod is not None and _find_dockerfile(ws / 'legal-graph') is not None
     services, volumes, caddy_aliases = _render_infra_services(ws, env=env, env_dir=env_dir, registry=registry,
         wh_url=wh_url, auth_host=auth_host, domain=domain, clamav_pids=[p['id'] for p in products if p['uses_clamav']], has_lg=has_lg)
     routes = []
@@ -333,8 +360,9 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
     if is_local and has_kanzlei: caddy_aliases.append(_env_host(f'sites.{domain}', env))
     caddyfile = _render_caddyfile(env, auth_host, pypi_host, routes, has_kanzlei, domain)
     compose = dict(services=services, networks={'ease-internal': dict(driver='bridge')}, volumes=volumes)
+    schedules = {'legal-graph-batch': _render_legal_graph_schedule(bool(legal_prod['stopped']))} if has_lg else {}
     return dict(env=env, products=rendered, compose=compose, caddyfile=caddyfile, alloy=_ALLOY_CFG,
-        pypi_proxy=Path(__file__).with_name('pypi_proxy.py').read_text())
+        pypi_proxy=Path(__file__).with_name('pypi_proxy.py').read_text(), schedules=schedules)
 
 def _verify_and_activate(hc, product:str, digest:str, env:str, health_url:str, rsc_url:str, service_token:str, rollback):
     if health_url:

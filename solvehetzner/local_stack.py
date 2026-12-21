@@ -564,6 +564,7 @@ def _product_extra_env(pid:str, creds:dict, role_pws:dict, *, db_host:str='postg
 def _worker_extra_env(pid:str, roles:dict, role_pws:dict, db_name:str, w_role:str, w_url:str, creds:dict, *, db_host:str='postgres')->dict:
     priv_role = roles.get('privacy_role', w_role)
     priv_url = _pg_url(priv_role, role_pws[priv_role], db_name, host=db_host)
+    if pid == 'legal': return dict(WORKER_DATABASE_URL=w_url, EASE_WRITER_DATABASE_URL=w_url)
     if pid in ('steuer', 'immowert'): return dict(DATABASE_PRIVACY_URL=priv_url)
     if pid == 'visual-editing': return dict(EASE_RECONCILE_TOKEN=creds['service_tokens']['visual-editing-reconcile'])
     if pid != 'rac': return {}
@@ -571,6 +572,15 @@ def _worker_extra_env(pid:str, roles:dict, role_pws:dict, db_name:str, w_role:st
         EASE_PRIVACY_TOKEN=creds['service_tokens']['rac-privacy'],
         EASE_RESERVATION_RECONCILIATION_TOKEN=creds['service_tokens']['rac-reconcile'],
         EASE_NOTIFICATION_MAINTENANCE_TOKEN=creds['service_tokens']['rac-notify'])
+
+def _write_legal_graph_envs(env_dir:Path, role_pws:dict, *, env:str, db_host:str, s3_ep:str, s3_ak:str, s3_sk:str, dr_ep:str, dr_region:str):
+    mig_url = _pg_url('legal_graph', role_pws['legal_graph'], 'legal_graph', host=db_host)
+    imp_url = _pg_url('legal_graph_importer', role_pws['legal_graph_importer'], 'legal_graph', host=db_host)
+    _write_env(env_dir / 'legal-graph-migrate.env', dict(EASE_ENVIRONMENT=env, DATABASE_URL=mig_url, LEGAL_GRAPH_MIGRATION_URL=mig_url))
+    _write_env(env_dir / 'legal-graph.env', dict(EASE_ENVIRONMENT=env, DATABASE_URL=imp_url, LEGAL_GRAPH_IMPORT_URL=imp_url,
+        LEGAL_GRAPH_RAW='/graph-raw', LEGAL_GRAPH_S3_ENDPOINT=s3_ep, LEGAL_GRAPH_S3_BUCKET=f'ease-{env}-legal-graph',
+        LEGAL_GRAPH_DR_ENDPOINT=dr_ep, LEGAL_GRAPH_DR_REGION=dr_region, LEGAL_GRAPH_DR_BUCKET=f'ease-{env}-legal-graph-dr',
+        AWS_ACCESS_KEY_ID=s3_ak, AWS_SECRET_ACCESS_KEY=s3_sk))
 
 def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:str, *, env:str='local',
     db_host:str='postgres', s3_ep:str=None, s3_access_key:str=None, s3_secret_key:str=None):
@@ -707,12 +717,8 @@ dkim_alignment = "relaxed"
         AWS_SECRET_ACCESS_KEY=creds['s3_secret_key'], EASE_BACKUP_ENCRYPTION_KEY=creds['backup_key'],
         EASE_WORM_BUCKET='ease-local-worm-backups'))
     if any(p['id'] == 'legal' for p in products):
-        _write_env(env_dir / 'legal-graph-migrate.env', dict(EASE_ENVIRONMENT='local',
-            DATABASE_URL=_pg_url('legal_graph', role_pws['legal_graph'], 'legal_graph'),
-            LEGAL_GRAPH_MIGRATION_URL=_pg_url('legal_graph', role_pws['legal_graph'], 'legal_graph')))
-        _write_env(env_dir / 'legal-graph.env', dict(EASE_ENVIRONMENT='local',
-            DATABASE_URL=_pg_url('legal_graph_importer', role_pws['legal_graph_importer'], 'legal_graph'),
-            LEGAL_GRAPH_IMPORT_URL=_pg_url('legal_graph_importer', role_pws['legal_graph_importer'], 'legal_graph')))
+        _write_legal_graph_envs(env_dir, role_pws, env='local', db_host='postgres', s3_ep='http://s3:8333',
+            s3_ak=creds['s3_access_key'], s3_sk=creds['s3_secret_key'], dr_ep='http://s3:8333', dr_region='fsn1')
     if (ws / 'sandbox-fleet-manager').is_dir():
         _write_env(env_dir / 'sandbox-fleet.env', dict(SANDBOX_FLEET_API_TOKEN=secrets.token_hex(24), EASE_ENVIRONMENT='local'))
     for p in products:
@@ -781,7 +787,8 @@ if [ "${2:-}" = "--with-zitadel" ]; then docker compose up -d --wait zitadel zit
 
 def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='dev', domain:str='ease-ai.de',
     pypi_host:str='pypi.ease-ai.de', db_host:str='10.24.0.200', pypi_user:str='ease', pypi_hash:str='',
-    s3_access_key:str='', s3_secret_key:str='', product_ids:set[str]=None, include_stopped:bool=True)->dict:
+    s3_access_key:str='', s3_secret_key:str='', graph_s3_access_key:str='', graph_s3_secret_key:str='',
+    product_ids:set[str]=None, include_stopped:bool=True)->dict:
     "Materialize an idempotent Hetzner app-1 + db-1 bootstrap bundle reusing render_stack, render_init_db_sql, and env builders."
     if env not in ('dev', 'prod'): raise ValueError(f'env must be dev or prod, got {env!r}')
     ws, root = Path(workspace).resolve(), Path(out_dir).resolve()
@@ -813,12 +820,15 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
     _write_env(env_dir / 'ease-mail-relay-migrate.env', dict(EASE_ENVIRONMENT=env, DATABASE_URL=relay_db))
     if not (app_dir / 'mail-relay.toml').is_file(): (app_dir / 'mail-relay.toml').write_text('version = 1\nmailboxes = []\n')
     if any(p['id'] == 'legal' for p in products):
-        _write_env(env_dir / 'legal-graph-migrate.env', dict(EASE_ENVIRONMENT=env,
-            DATABASE_URL=_pg_url('legal_graph', role_pws['legal_graph'], 'legal_graph', host=db_host),
-            LEGAL_GRAPH_MIGRATION_URL=_pg_url('legal_graph', role_pws['legal_graph'], 'legal_graph', host=db_host)))
-        _write_env(env_dir / 'legal-graph.env', dict(EASE_ENVIRONMENT=env,
-            DATABASE_URL=_pg_url('legal_graph_importer', role_pws['legal_graph_importer'], 'legal_graph', host=db_host),
-            LEGAL_GRAPH_IMPORT_URL=_pg_url('legal_graph_importer', role_pws['legal_graph_importer'], 'legal_graph', host=db_host)))
+        gak = graph_s3_access_key or os.environ.get('LEGAL_GRAPH_S3_ACCESS_KEY', '')
+        gsk = graph_s3_secret_key or os.environ.get('LEGAL_GRAPH_S3_SECRET_KEY', '')
+        _write_legal_graph_envs(env_dir, role_pws, env=env, db_host=db_host, s3_ep='https://fsn1.your-objectstorage.com',
+            s3_ak=gak, s3_sk=gsk, dr_ep='https://nbg1.your-objectstorage.com', dr_region='nbg1')
+    for name, sched in (stack.get('schedules') or {}).items():
+        sdir = app_dir / 'systemd'
+        sdir.mkdir(exist_ok=True)
+        (sdir / f'{name}.service').write_text(sched['service'])
+        (sdir / f'{name}.timer').write_text(sched['timer'])
     for p in products: _product_env_files(env_dir, p, creds, domain, 'live', env=env, db_host=db_host, s3_access_key=ak, s3_secret_key=sk)
     pg_hc = dict(test=['CMD-SHELL', 'pg_isready -U postgres'], interval='3s', timeout='3s', retries=40)
     db_compose = dict(services=dict(postgres=dict(image='postgres:17', restart='unless-stopped', env_file=['./postgres.env'],
