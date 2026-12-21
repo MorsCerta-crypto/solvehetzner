@@ -19,7 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 ops = ["boto3>=1.34", "cryptography>=43"]
-dev = ["fastship", "pytest>=8", "pytest-asyncio>=0.24", "respx>=0.21", "fastaistyle", "pyskills"]
+dev = ["fastship", "pytest>=8", "pytest-asyncio>=0.24", "respx>=0.21", "fastaistyle", "pyskills", "solvehetzner[ops]"]
 
 [project.urls]
 Homepage = "https://github.com/MorsCerta-crypto/solvehetzner"
