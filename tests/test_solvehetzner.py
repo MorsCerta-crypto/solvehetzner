@@ -403,3 +403,24 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     db_comp = (db_d / 'compose.yaml').read_text()
     assert 'image: postgres:17' in db_comp and 'pgvector' not in db_comp
     assert '10.24.0.200:5432:5432' in db_comp and 'CREATE ROLE "steuer_privacy"' in (db_d / 'init-db.sql').read_text()
+
+
+def test_legal_graph_roles_and_startup(tmp_path):
+    ws = tmp_path / 'ws'
+    (ws / 'legal-doc' / 'ease').mkdir(parents=True)
+    (ws / 'legal-doc' / 'ease' / 'product.yaml').write_text(_PRODUCT_YAML)
+    (ws / 'legal-graph').mkdir(parents=True)
+    (ws / 'legal-graph' / 'Dockerfile').write_text('FROM python:3.13-slim\nCMD ["legal-graph", "batch"]\n')
+    svcs = render_stack(ws, env='dev')['compose']['services']
+    assert svcs['legal-graph-migrate']['command'] == ['legal-graph', 'migrate']
+    assert svcs['legal-graph']['depends_on'] == {'legal-graph-migrate': {'condition': 'service_completed_successfully'}}
+    assert svcs['legal']['depends_on']['legal-graph-migrate'] == {'condition': 'service_completed_successfully'}
+    out = prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
+    app_d, db_d = tmp_path / 'bundle' / 'app', tmp_path / 'bundle' / 'db'
+    init_sql = (db_d / 'init-db.sql').read_text()
+    for role in ('legal_graph', 'legal_graph_reader', 'legal_graph_importer'): assert f'CREATE ROLE "{role}"' in init_sql
+    assert 'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "legal_graph_reader"' not in init_sql
+    assert 'postgresql://legal_graph_reader:' in (app_d / 'secrets' / 'dev' / 'legal.env').read_text()
+    assert 'LEGAL_GRAPH_MIGRATION_URL=postgresql://legal_graph:' in (app_d / 'secrets' / 'dev' / 'legal-graph-migrate.env').read_text()
+    assert 'LEGAL_GRAPH_IMPORT_URL=postgresql://legal_graph_importer:' in (app_d / 'secrets' / 'dev' / 'legal-graph.env').read_text()
+    assert out['env'] == 'dev'
