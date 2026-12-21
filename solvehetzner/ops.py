@@ -184,7 +184,7 @@ def _product_deps(p:dict, env:str, has_core:bool, has_lg:bool)->dict:
         deps = {'zitadel': dict(condition='service_healthy')} if is_core else ({'core': dict(condition='service_healthy')} if has_core else {})
         if env == 'dev' and is_core: deps['mailpit'] = dict(condition='service_healthy')
     if p['uses_clamav']: deps['clamav'] = dict(condition='service_healthy')
-    if pid == 'legal' and has_lg: deps['legal-graph'] = dict(condition='service_started')
+    if pid == 'legal' and has_lg: deps['legal-graph-migrate'] = dict(condition='service_completed_successfully')
     return deps
 
 def _render_worker_services(p:dict, img:str, env_dir:str, env:str)->dict:
@@ -295,12 +295,18 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
             volumes['mailpit_data'] = {}
     if has_lg:
         lg_img = 'ease-local/legal-graph:latest' if is_local else f'${{{_image_env_var("legal-graph")}:-{registry}/legal-graph:latest}}'
-        lg = dict(image=lg_img, restart='unless-stopped', env_file=[f'{env_dir}/legal-graph.env'], networks=['ease-internal'])
+        lg_mig = dict(image=lg_img, restart='no', command=['legal-graph', 'migrate'],
+            env_file=[f'{env_dir}/legal-graph-migrate.env'], networks=['ease-internal'], healthcheck=dict(disable=True))
+        lg = dict(image=lg_img, restart='no', command=['legal-graph', 'batch'], env_file=[f'{env_dir}/legal-graph.env'],
+            networks=['ease-internal'], healthcheck=dict(disable=True), depends_on={'legal-graph-migrate': dict(condition='service_completed_successfully')})
         if is_local:
-            lg.update(build=_local_build(ws / 'legal-graph', _find_dockerfile(ws / 'legal-graph'), wh_url),
-                extra_hosts=['host.docker.internal:host-gateway'], profiles=['legal', 'all'],
+            lg_mig.update(extra_hosts=['host.docker.internal:host-gateway'], profiles=['legal', 'all'],
                 depends_on={'bootstrap-db': dict(condition='service_completed_successfully')})
+            lg.update(build=_local_build(ws / 'legal-graph', _find_dockerfile(ws / 'legal-graph'), wh_url),
+                extra_hosts=['host.docker.internal:host-gateway'], profiles=['legal', 'all'])
+            _apply_local_ca(lg_mig)
             _apply_local_ca(lg)
+        services['legal-graph-migrate'] = lg_mig
         services['legal-graph'] = lg
     return services, volumes, caddy_aliases
 
