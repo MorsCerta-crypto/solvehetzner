@@ -318,18 +318,6 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
         volumes=['clamav_db:/var/lib/clamav'], networks=['ease-internal'],
         healthcheck=dict(test=['CMD', 'clamdscan', '--ping', '3'], interval='10s', timeout='10s', start_period='180s', retries=30))
     if is_local: clamav['profiles'] = sorted(set(clamav_pids) | {'clamav', 'all'})
-    relay_img = 'ease-local/ease-mail-relay:latest' if is_local else f'${{{_image_env_var("ease-mail-relay")}:-{registry}/ease-mail-relay:latest}}'
-    relay = dict(image=relay_img, restart='unless-stopped', command=['sync', '--loop', '--interval', '10' if is_local else '60'],
-        env_file=[f'{env_dir}/mail-relay.env'], volumes=['./mail-relay.toml:/etc/ease/mail-relay.toml:ro'], networks=['ease-internal'],
-        healthcheck=dict(test=['CMD', 'ease-mail-relay', 'healthcheck'], interval='15s', timeout='5s', retries=3))
-    if is_local:
-        df = _find_dockerfile(ws / 'ease-mail-relay')
-        if df:
-            relay['build'] = _local_build(ws / 'ease-mail-relay', df, wh_url)
-            relay['extra_hosts'] = ['host.docker.internal:host-gateway']
-        relay['depends_on'] = {'bootstrap-core': dict(condition='service_completed_successfully'),
-            'mail-relay-migrate': dict(condition='service_completed_successfully'), 'greenmail': dict(condition='service_started')}
-        _apply_local_ca(relay)
     llm_img = 'ease-local/ease-llm-relay:latest' if is_local else f'${{{_image_env_var("ease-llm-relay")}:-{registry}/ease-llm-relay:latest}}'
     llm_relay = dict(image=llm_img, restart='unless-stopped', command=['serve'],
         env_file=[f'{env_dir}/llm-relay.env'], volumes=['./llm-relay.json:/etc/ease/llm-relay.json:ro'], networks=['ease-internal'],
@@ -354,12 +342,9 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
     uptime_kuma = dict(image='louislam/uptime-kuma:1', restart='unless-stopped', profiles=['obs', 'all'],
         ports=['127.0.0.1:3001:3001'], volumes=['uptime_kuma_data:/app/data'], networks=['ease-internal'])
     services = {'caddy': caddy, 'clamav': clamav, 'alloy': alloy, 'loki': loki, 'grafana': grafana,
-        'uptime-kuma': uptime_kuma, 'ease-mail-relay': relay, 'ease-llm-relay': llm_relay}
+        'uptime-kuma': uptime_kuma, 'ease-llm-relay': llm_relay}
     volumes = dict(caddy_data={}, caddy_config={}, clamav_db={}, loki_data={}, grafana_data={}, uptime_kuma_data={})
     if is_local:
-        services['mail-relay-migrate'] = _apply_local_ca(dict(image=relay_img, restart='no', command=['migrate'],
-            env_file=[f'{env_dir}/mail-relay.env'], networks=['ease-internal'], healthcheck=dict(disable=True),
-            depends_on={'bootstrap-db': dict(condition='service_completed_successfully')}))
         services['llm-relay-migrate'] = _apply_local_ca(dict(image=llm_img, restart='no', command=['migrate'],
             env_file=[f'{env_dir}/llm-relay.env'], networks=['ease-internal'], healthcheck=dict(disable=True),
             depends_on={'bootstrap-db': dict(condition='service_completed_successfully')}))

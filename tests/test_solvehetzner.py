@@ -198,8 +198,7 @@ def test_ops_render_stack_deploy_and_worm_restore(tmp_path):
     assert 'mailpit' in svcs and 'mailpit_data' in stack['compose']['volumes']
     assert './certs/root.crt:/etc/ease/mailpit-ca.crt:ro' in svcs['legal']['volumes']
     assert './certs/root.crt:/etc/ease/mailpit-ca.crt:ro' in svcs['legal-fast']['volumes']
-    assert svcs['ease-mail-relay']['image'].startswith('${EASE_IMAGE_EASE_MAIL_RELAY:-ghcr.io/morscerta-crypto/')
-    assert './mail-relay.toml:/etc/ease/mail-relay.toml:ro' in svcs['ease-mail-relay']['volumes']
+    assert 'ease-mail-relay' not in svcs
     assert svcs['ease-llm-relay']['image'].startswith('${EASE_IMAGE_EASE_LLM_RELAY:-ghcr.io/morscerta-crypto/')
     assert './llm-relay.json:/etc/ease/llm-relay.json:ro' in svcs['ease-llm-relay']['volumes']
     assert 'handle /ui/v2/login*' in stack['caddyfile'] and 'reverse_proxy zitadel-login:3000' in stack['caddyfile']
@@ -298,8 +297,6 @@ def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
     (ws / 'steuerberater-platform' / 'ease').mkdir(parents=True)
     (ws / 'steuerberater-platform' / 'Dockerfile').write_text('FROM python:3.13-slim\n')
     (ws / 'steuerberater-platform' / 'ease' / 'product.yaml').write_text(_STEUER_YAML)
-    (ws / 'ease-mail-relay').mkdir()
-    (ws / 'ease-mail-relay' / 'Dockerfile').write_text('FROM python:3.13-slim\n')
     (ws / 'ease-llm-relay').mkdir()
     (ws / 'ease-llm-relay' / 'Dockerfile').write_text('FROM python:3.13-slim\n')
 
@@ -309,7 +306,7 @@ def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
     comp = yaml.safe_load((sdir / 'compose.yaml').read_text())
     svcs = comp['services']
     for name in ('postgres', 's3', 'mailpit', 'greenmail', 'zitadel', 'llm-mock', 'bootstrap-db', 'bootstrap-zitadel',
-        'bootstrap-core', 'core', 'core-migrate', 'core-monitor', 'ease-mail-relay', 'mail-relay-migrate',
+        'bootstrap-core', 'core', 'core-migrate', 'core-monitor',
         'ease-llm-relay', 'llm-relay-migrate', 'caddy',
         'backup-runner', 'uptime-kuma', 'grafana', 'loki', 'steuer', 'steuer-migrate', 'steuer-encrypted-documents', 'clamav'):
         assert name in svcs
@@ -403,8 +400,7 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert 'OIDC_CLIENT_ID=' in st_env and 'S3_BUCKET=ease-dev-steuer' in st_env
     assert 'EASE_EMAIL_PROVIDER=smtp' in st_env and 'EASE_SMTP_HOST=mailpit' in st_env and 'EASE_SMTP_CA_FILE=/etc/ease/mailpit-ca.crt' in st_env
     assert (app_d / 'certs' / 'root.crt').is_file() and (app_d / 'secrets' / 'dev' / 'mailpit.env').is_file()
-    assert (app_d / 'mail-relay.toml').read_text() == 'version = 1\nmailboxes = []\n'
-    assert '10.24.0.200:5432/ease_mail_relay' in (app_d / 'secrets' / 'dev' / 'ease-mail-relay-migrate.env').read_text()
+    assert not (app_d / 'mail-relay.toml').exists()
     assert '10.24.0.200:5432/ease_llm_relay' in (app_d / 'secrets' / 'dev' / 'ease-llm-relay-migrate.env').read_text()
     assert json.loads((app_d / 'llm-relay.json').read_text())['products']['steuer']['monthly_eur'] == 25.0
     assert 'ZITADEL_FIRSTINSTANCE_LOGINCLIENTPATPATH=/zitadel-init/login-client.pat' in (app_d / 'secrets' / 'dev' / 'zitadel.env').read_text()
