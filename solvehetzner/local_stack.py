@@ -88,15 +88,15 @@ def ensure_local_certs(certs_dir:str|Path, hosts:list[str]=(), *, domain:str='ea
     return paths
 
 def build_wheelhouse_index(dist_dir:str|Path)->dict:
-    "Generate a PEP-503 simple HTML index under <dist_dir>/simple/ pointing at local .whl files."
+    "Generate a PEP-503 simple HTML index under <dist_dir>/simple/ pointing at local .whl and .tar.gz distributions."
     root = Path(dist_dir)
     simple = root / 'simple'
     simple.mkdir(parents=True, exist_ok=True)
     pkgs = {}
-    for whl in sorted(root.glob('*.whl')):
-        sha = hashlib.sha256(whl.read_bytes()).hexdigest()
-        pkg = normalize_pkg(whl.name.split('-', 1)[0])
-        pkgs.setdefault(pkg, []).append((whl.name, sha))
+    for dist in sorted([*root.glob('*.whl'), *root.glob('*.tar.gz')]):
+        sha = hashlib.sha256(dist.read_bytes()).hexdigest()
+        pkg = normalize_pkg(re.split(r'-\d', dist.name, maxsplit=1)[0])
+        pkgs.setdefault(pkg, []).append((dist.name, sha))
     for pkg, files in sorted(pkgs.items()):
         pdir = simple / pkg
         pdir.mkdir(parents=True, exist_ok=True)
@@ -387,7 +387,7 @@ async def register_services(store, cfg, creds, registered):
     for mf in sorted(MANIFEST_DIR.glob('*.yaml')):
         raw = yaml.safe_load(mf.read_text()) or {}
         pid = raw.get('id')
-        if not pid or pid == 'core' or pid not in registered: continue
+        if not pid or pid == 'core' or pid not in registered or pid not in (cfg.get('products') or {}): continue
         cid = ((cfg.get('products') or {}).get(pid) or {}).get('oidc_client_id', '')
         if tokens.get(pid):
             await store.register_service(f'local-{pid}-web', pid, tokens[pid], cid, ['identity', 'access', 'usage', 'email'])
@@ -887,7 +887,7 @@ def up_local_stack(workspace:str|Path='.', *, state_dir:str|Path=None, product_i
     if build:
         dpath = (ws / dist_dir) if not Path(dist_dir).is_absolute() else Path(dist_dir)
         srv = None
-        if dpath.is_dir() and any(dpath.glob('*.whl')):
+        if dpath.is_dir() and (any(dpath.glob('*.whl')) or any(dpath.glob('*.tar.gz'))):
             build_wheelhouse_index(dpath)
             srv = ThreadingHTTPServer(('127.0.0.1', wheelhouse_port), partial(SimpleHTTPRequestHandler, directory=str(dpath.resolve())))
             threading.Thread(target=srv.serve_forever, daemon=True).start()
