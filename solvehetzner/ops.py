@@ -330,6 +330,18 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
         relay['depends_on'] = {'bootstrap-core': dict(condition='service_completed_successfully'),
             'mail-relay-migrate': dict(condition='service_completed_successfully'), 'greenmail': dict(condition='service_started')}
         _apply_local_ca(relay)
+    llm_img = 'ease-local/ease-llm-relay:latest' if is_local else f'${{{_image_env_var("ease-llm-relay")}:-{registry}/ease-llm-relay:latest}}'
+    llm_relay = dict(image=llm_img, restart='unless-stopped', command=['serve'],
+        env_file=[f'{env_dir}/llm-relay.env'], volumes=['./llm-relay.json:/etc/ease/llm-relay.json:ro'], networks=['ease-internal'],
+        healthcheck=dict(test=['CMD', 'ease-llm-relay', 'healthcheck'], interval='15s', timeout='5s', retries=3))
+    if is_local:
+        df = _find_dockerfile(ws / 'ease-llm-relay')
+        if df:
+            llm_relay['build'] = _local_build(ws / 'ease-llm-relay', df, wh_url)
+            llm_relay['extra_hosts'] = ['host.docker.internal:host-gateway']
+        llm_relay['depends_on'] = {'llm-relay-migrate': dict(condition='service_completed_successfully'),
+            'llm-mock': dict(condition='service_started')}
+        _apply_local_ca(llm_relay)
     alloy = dict(image='grafana/alloy:latest', restart='unless-stopped', profiles=['obs', 'all'],
         volumes=['./config.alloy:/etc/alloy/config.alloy:ro', '/var/run/docker.sock:/var/run/docker.sock:ro'],
         environment=dict(HETZNER_LOKI_PUSH_URL='${HETZNER_LOKI_PUSH_URL:-http://loki:3100/loki/api/v1/push}',
@@ -342,11 +354,14 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
     uptime_kuma = dict(image='louislam/uptime-kuma:1', restart='unless-stopped', profiles=['obs', 'all'],
         ports=['127.0.0.1:3001:3001'], volumes=['uptime_kuma_data:/app/data'], networks=['ease-internal'])
     services = {'caddy': caddy, 'clamav': clamav, 'alloy': alloy, 'loki': loki, 'grafana': grafana,
-        'uptime-kuma': uptime_kuma, 'ease-mail-relay': relay}
+        'uptime-kuma': uptime_kuma, 'ease-mail-relay': relay, 'ease-llm-relay': llm_relay}
     volumes = dict(caddy_data={}, caddy_config={}, clamav_db={}, loki_data={}, grafana_data={}, uptime_kuma_data={})
     if is_local:
         services['mail-relay-migrate'] = _apply_local_ca(dict(image=relay_img, restart='no', command=['migrate'],
             env_file=[f'{env_dir}/mail-relay.env'], networks=['ease-internal'], healthcheck=dict(disable=True),
+            depends_on={'bootstrap-db': dict(condition='service_completed_successfully')}))
+        services['llm-relay-migrate'] = _apply_local_ca(dict(image=llm_img, restart='no', command=['migrate'],
+            env_file=[f'{env_dir}/llm-relay.env'], networks=['ease-internal'], healthcheck=dict(disable=True),
             depends_on={'bootstrap-db': dict(condition='service_completed_successfully')}))
         lsvcs, lvols = _local_backing_services(ws, env_dir, wh_url, auth_host, 'ease-local/core:latest')
         services.update(lsvcs)
