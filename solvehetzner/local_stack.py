@@ -292,7 +292,8 @@ def ensure_login_client_pat(pat):
 
 def ensure_smtp(pat):
     host, user, pw = os.environ.get('ZITADEL_SMTP_HOST', ''), os.environ.get('ZITADEL_SMTP_USER', ''), os.environ.get('ZITADEL_SMTP_PASSWORD', '')
-    sender = os.environ.get('ZITADEL_SMTP_SENDER') or f"noreply@{HOST.removeprefix('auth.')}"
+    dom = HOST.removeprefix('auth.')
+    sender = os.environ.get('ZITADEL_SMTP_SENDER') or (f'noreply@{dom}' if dom.startswith(('local.', 'dev.')) else f'noreply@mail.{dom}')
     tls = os.environ.get('ZITADEL_SMTP_TLS', 'true').lower() != 'false'
     mp_env = ENV_DIR / 'mailpit.env'
     if not host and mp_env.is_file():
@@ -596,9 +597,10 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
         mail_dom = f'local.{domain}' if is_local else f'dev.{domain}'
         common.update(EASE_SMTP_HOST='mailpit', EASE_SMTP_PORT='1025', EASE_SMTP_SECURITY='starttls', EASE_SMTP_USERNAME='ease',
             EASE_SMTP_PASSWORD=creds['mailpit_password'], EASE_EMAIL_PROVIDER='smtp', EASE_EMAIL_SENDER=f'noreply@{mail_dom}',
-            EASE_DEV_TEST_RECIPIENT=f'owner@{mail_dom}')
+            EASE_EMAIL_INBOUND_DOMAIN=f'reply.{mail_dom}', EASE_DEV_TEST_RECIPIENT=f'owner@{mail_dom}')
         if not is_local: common['EASE_SMTP_CA_FILE'] = _DEV_MAILPIT_CA_PATH
-    else: common.update(EASE_EMAIL_PROVIDER='lettermint', EASE_EMAIL_SENDER=f'noreply@{domain}')
+    else: common.update(EASE_EMAIL_PROVIDER='lettermint', EASE_EMAIL_SENDER=f'noreply@mail.{domain}',
+        EASE_EMAIL_EXTERNAL_SENDER=f'noreply@notify.{domain}', EASE_EMAIL_INBOUND_DOMAIN=f'reply.{domain}')
     if llm_mode == 'mock':
         common.update(MISTRAL_BASE_URL='http://llm-mock:8090/v1', MISTRAL_API_KEY='local-mock-token',
             LLM_BASE_URL='http://llm-mock:8090/v1', LLM_API_KEY='local-mock-token')
@@ -615,7 +617,8 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
         if is_local: core_extra.update(PYTHONPATH='/bootstrap', EASE_COMPLIANCE_CONFIG='local_compliance:CONFIG')
         _write_env(env_dir / 'core.env', common | core_extra)
         _write_env(env_dir / 'core-migrate.env', dict(DATABASE_MIGRATION_URL=mig_url, EASE_DATABASE_URL=mig_url))
-        _write_env(env_dir / 'core-worker.env', common | dict(EASE_DATABASE_URL=rt_url, EASE_ZITADEL_BASE_URL=auth_url))
+        _write_env(env_dir / 'core-worker.env', common | dict(EASE_DATABASE_URL=rt_url, EASE_ZITADEL_BASE_URL=auth_url,
+            EASE_EMAIL_INGRESS_SECRET=creds['mail_webhook_secret']))
         return
     web_env = common | dict(DATABASE_URL=rt_url, EASE_SERVICE_TOKEN=creds['service_tokens'][pid],
         OIDC_CLIENT_ID='pending-bootstrap', OIDC_CLIENT_SECRET='pending-bootstrap')
