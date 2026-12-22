@@ -7,8 +7,8 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 import httpx, yaml
 from .storage import S3_ENDPOINTS, normalize_pkg, publish_wheel, s3_client as _make_s3_client
 
-__all__ = ['publish_wheel', 'discover_products', 'render_stack', 'deploy', 'restore_drill', 'restore_drill_local',
-    'backup_worm', 'encrypt_backup', 'decrypt_backup', 'render_sops_config', 'normalize_pkg']
+__all__ = ['publish_wheel', 'discover_products', 'render_alloy_config', 'render_stack', 'render_obs_stack', 'deploy',
+    'restore_drill', 'restore_drill_local', 'backup_worm', 'encrypt_backup', 'decrypt_backup', 'render_sops_config', 'normalize_pkg']
 
 _DIGEST_RE = re.compile(r'@sha256:[0-9a-f]{64}$')
 _SAFE_DB_RE = re.compile(r'^[a-z][a-z0-9_]{0,62}$')
@@ -21,9 +21,41 @@ _ALLOY_CFG = r"""discovery.docker "containers" {
   host = "unix:///var/run/docker.sock"
 }
 
+discovery.relabel "containers" {
+  targets = discovery.docker.containers.targets
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_ease_product"]
+    target_label  = "product"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_ease_env"]
+    target_label  = "env"
+  }
+}
+
 loki.source.docker "ease" {
   host       = "unix:///var/run/docker.sock"
-  targets    = discovery.docker.containers.targets
+  targets    = discovery.relabel.containers.output
+  forward_to = [loki.process.redact.receiver]
+}
+
+loki.process "redact" {
+  stage.replace {
+    expression = "(?i)(Bearer\\s+)[A-Za-z0-9._~+/=-]+"
+    replace    = "${1}[redacted]"
+  }
+  stage.replace {
+    expression = "(?i)((?:password|secret|token|cookie|authorization)[\"']?\\s*[:=]\\s*[\"']?)([^\\s\"',;]+)"
+    replace    = "${1}[redacted]"
+  }
+  stage.replace {
+    expression = "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"
+    replace    = "[redacted-email]"
+  }
   forward_to = [loki.write.hetzner.receiver]
 }
 
@@ -32,7 +64,35 @@ loki.write "hetzner" {
     url = sys.env("HETZNER_LOKI_PUSH_URL")
   }
 }
+
+prometheus.exporter.unix "host" {}
+
+prometheus.scrape "host" {
+  targets    = prometheus.exporter.unix.host.targets
+  forward_to = [prometheus.remote_write.hetzner.receiver]
+}
+
+prometheus.remote_write "hetzner" {
+  endpoint {
+    url = sys.env("HETZNER_METRICS_PUSH_URL")
+  }
+}
 """
+
+_ALLOY_POSTGRES_CFG = r"""
+prometheus.exporter.postgres "db" {
+  data_source_names = [sys.env("POSTGRES_EXPORTER_DSN")]
+}
+
+prometheus.scrape "postgres" {
+  targets    = prometheus.exporter.postgres.db.targets
+  forward_to = [prometheus.remote_write.hetzner.receiver]
+}
+"""
+
+def render_alloy_config(*, include_postgres:bool=False)->str:
+    "Render Grafana Alloy config with container labels, PII redaction, host metrics, and optional PostgreSQL exporter."
+    return _ALLOY_CFG + _ALLOY_POSTGRES_CFG if include_postgres else _ALLOY_CFG
 
 def _image_env_var(product:str)->str: return f"EASE_IMAGE_{re.sub(r'[^A-Za-z0-9]+', '_', product).upper()}"
 
@@ -200,6 +260,7 @@ def _render_worker_services(p:dict, img:str, env_dir:str, env:str)->dict:
     for w in p['workers']:
         if not (w.get('id') and w.get('command')): continue
         wsvc = dict(image=img, restart='unless-stopped', command=list(w['command']), env_file=[_worker_env_file(env_dir, pid, w)],
+            labels={'ease.product': pid, 'ease.env': env, 'ease.service': f"{pid}-{w['id']}"},
             networks=['ease-internal'], healthcheck=dict(whc), depends_on={pid: dict(condition='service_healthy')})
         grace = w.get('stop_grace_seconds') or w.get('stop_seconds')
         if grace: wsvc['stop_grace_period'] = f'{int(grace)}s'
@@ -230,7 +291,8 @@ def _render_product_services(p:dict, *, env:str, is_local:bool, env_dir:str, reg
         svcs[f'{pid}-migrate'] = msvc
         deps[f'{pid}-migrate'] = dict(condition='service_completed_successfully')
     svc = dict(image=img, restart='unless-stopped', command=list(web.get('command') or []),
-        env_file=[f'{env_dir}/{pid}.env'], networks=['ease-internal'], healthcheck=_http_healthcheck(port, hpath, host))
+        env_file=[f'{env_dir}/{pid}.env'], labels={'ease.product': pid, 'ease.env': env, 'ease.service': pid},
+        networks=['ease-internal'], healthcheck=_http_healthcheck(port, hpath, host))
     if deps: svc['depends_on'] = deps
     if is_local:
         if is_core: svc['volumes'] = ['./bootstrap:/bootstrap:ro']
@@ -270,7 +332,9 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
         _apply_local_ca(relay)
     alloy = dict(image='grafana/alloy:latest', restart='unless-stopped', profiles=['obs', 'all'],
         volumes=['./config.alloy:/etc/alloy/config.alloy:ro', '/var/run/docker.sock:/var/run/docker.sock:ro'],
-        environment=dict(HETZNER_LOKI_PUSH_URL='http://loki:3100/loki/api/v1/push'), networks=['ease-internal'])
+        environment=dict(HETZNER_LOKI_PUSH_URL='${HETZNER_LOKI_PUSH_URL:-http://loki:3100/loki/api/v1/push}',
+            HETZNER_METRICS_PUSH_URL='${HETZNER_METRICS_PUSH_URL:-http://victoriametrics:8428/api/v1/write}'),
+        networks=['ease-internal'])
     loki = dict(image='grafana/loki:latest', restart='unless-stopped', profiles=['obs', 'all'],
         command=['-config.file=/etc/loki/local-config.yaml'], volumes=['loki_data:/loki'], networks=['ease-internal'])
     grafana = dict(image='grafana/grafana:latest', restart='unless-stopped', profiles=['obs', 'all'],
@@ -310,10 +374,10 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
         volumes['legal_graph_raw'] = {}
         if is_local:
             lg_profs = sorted(set(lg_pids) | {'all'})
-            lg_mig.update(extra_hosts=['host.docker.internal:host-gateway'], profiles=lg_profs,
+            lg_mig.update(build=_local_build(ws / 'legal-graph', _find_dockerfile(ws / 'legal-graph'), wh_url),
+                extra_hosts=['host.docker.internal:host-gateway'], profiles=lg_profs,
                 depends_on={'bootstrap-db': dict(condition='service_completed_successfully')})
-            lg.update(build=_local_build(ws / 'legal-graph', _find_dockerfile(ws / 'legal-graph'), wh_url),
-                extra_hosts=['host.docker.internal:host-gateway'], profiles=lg_profs)
+            lg.update(extra_hosts=['host.docker.internal:host-gateway'], profiles=['legal-graph-batch'])
             _apply_local_ca(lg_mig)
             _apply_local_ca(lg)
         services['legal-graph-migrate'] = lg_mig
@@ -370,8 +434,61 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
     caddyfile = _render_caddyfile(env, auth_host, pypi_host, routes, has_kanzlei, domain)
     compose = dict(services=services, networks={'ease-internal': dict(driver='bridge')}, volumes=volumes)
     schedules = {'legal-graph-batch': _render_legal_graph_schedule(all(p['stopped'] for p in lg_prods))} if has_lg else {}
-    return dict(env=env, products=rendered, compose=compose, caddyfile=caddyfile, alloy=_ALLOY_CFG,
+    return dict(env=env, products=rendered, compose=compose, caddyfile=caddyfile, alloy=render_alloy_config(),
         pypi_proxy=Path(__file__).with_name('pypi_proxy.py').read_text(), schedules=schedules)
+
+def _grafana_alert_rule(uid:str, title:str, *, ds_uid:str, expr:str, threshold:float, for_dur:str='5m', severity:str='critical')->dict:
+    q = dict(refId='A', relativeTimeRange={'from': 300, 'to': 0}, datasourceUid=ds_uid, model=dict(expr=expr, refId='A'))
+    cond = dict(refId='B', relativeTimeRange={'from': 300, 'to': 0}, datasourceUid='__expr__',
+        model=dict(type='threshold', expression='A', refId='B', conditions=[dict(evaluator=dict(type='gt', params=[threshold]))]))
+    return {'uid': uid, 'title': title, 'condition': 'B', 'data': [q, cond], 'for': for_dur,
+        'noDataState': 'OK', 'execErrState': 'Alerting', 'labels': dict(severity=severity), 'annotations': dict(summary=title)}
+
+def _render_grafana_provisioning()->dict:
+    ds = dict(apiVersion=1, datasources=[
+        dict(name='VictoriaMetrics', uid='victoriametrics', type='prometheus', access='proxy', url='http://victoriametrics:8428', isDefault=True),
+        dict(name='Loki', uid='loki', type='loki', access='proxy', url='http://loki:3100')])
+    cp = dict(apiVersion=1, contactPoints=[dict(orgId=1, name='ease-smtp',
+        receivers=[dict(uid='ease-smtp', type='email', settings=dict(addresses='${ALERT_EMAIL_TO}', singleEmail=True))])])
+    pol = dict(apiVersion=1, policies=[dict(orgId=1, receiver='ease-smtp', group_by=['alertname', 'product', 'env'],
+        group_wait='30s', group_interval='5m', repeat_interval='4h')])
+    rules = [_grafana_alert_rule('host-disk-high', 'Host disk usage > 80%', ds_uid='victoriametrics', threshold=80,
+        expr='100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})'),
+        _grafana_alert_rule('host-memory-high', 'Host memory usage > 85%', ds_uid='victoriametrics', threshold=85,
+            expr='100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)'),
+        _grafana_alert_rule('http-5xx-rate-high', 'HTTP 5xx rate > 1%', ds_uid='loki', threshold=1,
+            expr='100 * sum(count_over_time({service!=""} | json | status >= 500 [5m])) / clamp_min(sum(count_over_time({service!=""} | json | status >= 100 [5m])), 1)'),
+        _grafana_alert_rule('container-restarts', 'Container restart loop detected', ds_uid='loki', threshold=3, for_dur='2m',
+            expr='sum by (service) (count_over_time({service!=""} |~ "(?i)(OOMKilled|exited with code|Application startup complete)" [10m]))'),
+        _grafana_alert_rule('log-error-spike', 'Application error log spike', ds_uid='loki', threshold=20, for_dur='2m', severity='warning',
+            expr='sum by (product) (count_over_time({product!=""} | json | level=~"error|critical" [5m]))')]
+    grp = dict(apiVersion=1, groups=[dict(orgId=1, name='ease-baseline', folder='EASE', interval='1m', rules=rules)])
+    return {k: yaml.safe_dump(v, sort_keys=False) for k, v in dict(datasources=ds, contact_points=cp, policies=pol, rules=grp).items()}
+
+def render_obs_stack(workspace:str|Path, *, env:str='prod', bind_ip:str='10.24.0.250', product_ids:set[str]=None,
+    include_stopped:bool=False)->dict:
+    "Render the dedicated nbg1 obs-1 Compose stack (Loki, VictoriaMetrics, Bugsink, Uptime Kuma, Grafana SMTP) and Uptime checks."
+    products = discover_products(workspace, product_ids=product_ids, include_stopped=include_stopped)
+    smtp_env = dict(GF_SMTP_ENABLED='true', GF_SMTP_HOST='${GF_SMTP_HOST}', GF_SMTP_USER='${GF_SMTP_USER:-}',
+        GF_SMTP_PASSWORD='${GF_SMTP_PASSWORD:-}', GF_SMTP_FROM_ADDRESS='${GF_SMTP_FROM_ADDRESS:-alerts@ease-ai.de}',
+        GF_SMTP_FROM_NAME='EASE Alerts')
+    def _svc(image, port, vols, **kw):
+        return dict(image=image, restart='unless-stopped', ports=[port], volumes=vols, networks=['obs-internal'], **kw)
+    svcs = {'loki': _svc('grafana/loki:latest', f'{bind_ip}:3100:3100', ['loki_data:/loki'], command=['-config.file=/etc/loki/local-config.yaml']),
+        'victoriametrics': _svc('victoriametrics/victoria-metrics:latest', f'{bind_ip}:8428:8428', ['vm_data:/storage'],
+            command=['--storageDataPath=/storage', '--retentionPeriod=30d']),
+        'bugsink': _svc('bugsink/bugsink:latest', f'{bind_ip}:8000:8000', ['bugsink_data:/data'], env_file=[f'./secrets/{env}/bugsink.env']),
+        'uptime-kuma': _svc('louislam/uptime-kuma:1', '127.0.0.1:3001:3001', ['uptime_kuma_data:/app/data']),
+        'grafana': _svc('grafana/grafana:latest', '127.0.0.1:3000:3000',
+            ['grafana_data:/var/lib/grafana', './grafana/provisioning:/etc/grafana/provisioning:ro'],
+            env_file=[f'./secrets/{env}/grafana.env'], environment=smtp_env)}
+    vols = dict(loki_data={}, vm_data={}, bugsink_data={}, uptime_kuma_data={}, grafana_data={})
+    checks = [dict(name=f"{p['id']} ({env})", type='http', url=f"https://{_env_host(p['hostname'], env)}{p['health_path']}",
+        interval=60, maxretries=2, expiryNotification=True) for p in products]
+    checks.append(dict(name=f'backup-worm ({env})', type='push', interval=86400, maxretries=1))
+    compose = dict(services=svcs, networks={'obs-internal': dict(driver='bridge')}, volumes=vols)
+    return dict(env=env, products=[p['id'] for p in products], compose=compose, grafana=_render_grafana_provisioning(),
+        uptime_checks=checks, app_alloy=render_alloy_config(include_postgres=False), db_alloy=render_alloy_config(include_postgres=True))
 
 def _verify_and_activate(hc, product:str, digest:str, env:str, health_url:str, rsc_url:str, service_token:str, rollback):
     if health_url:
@@ -509,8 +626,16 @@ def _replace_db_name(db_url:str, db_name:str)->str:
     p = urlsplit(db_url)
     return urlunsplit((p.scheme, p.netloc, f'/{db_name}', p.query, p.fragment))
 
+def _ping_heartbeat(url:str, msg:str, *, http_client=None)->bool:
+    hc = http_client or httpx.Client(timeout=10.0)
+    try: return hc.get(url, params=dict(status='up', msg=msg)).status_code < 400
+    except Exception: return False
+    finally:
+        if http_client is None: hc.close()
+
 def backup_worm(db_name:str, bucket:str, *, db_url:str=None, env:str='prod', key:str|bytes=None, retention_days:int=35,
-    endpoint_url:str=None, region:str='nbg1', prefix:str='pg-worm', s3_client=None, dump_fn=None, dry_run:bool=False)->dict:
+    endpoint_url:str=None, region:str='nbg1', prefix:str='pg-worm', s3_client=None, dump_fn=None,
+    heartbeat_url:str=None, http_client=None, dry_run:bool=False)->dict:
     "Dump PostgreSQL, AES-256-GCM encrypt (EASEBKP1), and upload to Hetzner nbg1 / local S3 with Object Lock COMPLIANCE."
     if retention_days < 1: raise ValueError('retention_days must be >= 1')
     now = datetime.now(timezone.utc)
@@ -531,8 +656,10 @@ def backup_worm(db_name:str, bucket:str, *, db_url:str=None, env:str='prod', key
     s3.put_object(Bucket=bucket, Key=s3_key, Body=body, ContentType='application/octet-stream', ContentMD5=md5_b64,
         ObjectLockMode='COMPLIANCE', ObjectLockRetainUntilDate=retain_until,
         Metadata={'sha256': stats['plaintext_sha256'], 'ciphertext-sha256': stats['ciphertext_sha256'], 'scope': scope, 'env': env, 'db': db_name})
+    hb = heartbeat_url if heartbeat_url is not None else os.environ.get('EASE_BACKUP_HEARTBEAT_URL', '')
+    hb_ok = _ping_heartbeat(hb, f'{db_name}:{s3_key}', http_client=http_client) if hb else None
     return dict(bucket=bucket, key=s3_key, scope=scope, endpoint_url=ep, region=region, object_lock_mode='COMPLIANCE',
-        retain_until=retain_until.strftime('%Y-%m-%dT%H:%M:%SZ'), dry_run=False, **stats)
+        retain_until=retain_until.strftime('%Y-%m-%dT%H:%M:%SZ'), dry_run=False, heartbeat_ok=hb_ok, **stats)
 
 def _fetch_and_decrypt_backup(s3, bucket:str, db_name:str, *, s3_key:str, prefix:str, env:str, key:str|bytes)->tuple[str, dict, dict, bytes]:
     if not s3_key:

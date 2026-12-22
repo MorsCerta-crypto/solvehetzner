@@ -11,7 +11,8 @@ from solvehetzner.cli import run_cli
 from solvehetzner.dns import ensure_wildcard
 from solvehetzner.local_stack import (build_wheelhouse_index, prepare_local_stack, prepare_remote_bootstrap,
     run_local_backup_drill, totp_code, up_local_stack)
-from solvehetzner.ops import (backup_worm, decrypt_backup, deploy, publish_wheel, render_sops_config, render_stack, restore_drill)
+from solvehetzner.ops import (backup_worm, decrypt_backup, deploy, publish_wheel, render_alloy_config,
+    render_obs_stack, render_sops_config, render_stack, restore_drill)
 from solvehetzner.pypi_proxy import make_handler, resolve_pypi_path, sign_s3_request
 from solvehetzner.storage import bucket_usage, ensure_bucket, verify_bucket_worm
 
@@ -447,8 +448,41 @@ def test_legal_graph_roles_and_startup(tmp_path):
     assert not both['schedules']['legal-graph-batch']['paused']
     assert both['compose']['services']['steuer']['depends_on']['legal-graph-migrate'] == {'condition': 'service_completed_successfully'}
     local_svcs = render_stack(ws, env='local')['compose']['services']
-    assert local_svcs['legal-graph']['profiles'] == ['all', 'legal', 'steuer']
+    assert local_svcs['legal-graph-migrate']['profiles'] == ['all', 'legal', 'steuer'] and local_svcs['legal-graph']['profiles'] == ['legal-graph-batch']
     out2 = prepare_remote_bootstrap(ws, tmp_path / 'bundle2', env='dev', pypi_hash='$2a$14$hash',
         s3_access_key='ak', s3_secret_key='sk', include_stopped=True)
     assert 'LEGAL_GRAPH_READ_URL=postgresql://legal_graph_reader:' in (tmp_path / 'bundle2' / 'app' / 'secrets' / 'dev' / 'steuer.env').read_text()
     assert 'steuer' in out2['products']
+
+def test_obs_stack_alloy_and_backup_heartbeat(tmp_path):
+    ws = tmp_path / 'ws'
+    (ws / 'legal-doc' / 'ease').mkdir(parents=True)
+    (ws / 'legal-doc' / 'ease' / 'product.yaml').write_text(_PRODUCT_YAML)
+    obs = render_obs_stack(ws, env='prod')
+    svcs = obs['compose']['services']
+    for name in ('loki', 'victoriametrics', 'bugsink', 'uptime-kuma', 'grafana'): assert name in svcs
+    assert svcs['loki']['ports'] == ['10.24.0.250:3100:3100']
+    assert svcs['victoriametrics']['ports'] == ['10.24.0.250:8428:8428']
+    assert svcs['bugsink']['ports'] == ['10.24.0.250:8000:8000']
+    assert svcs['grafana']['ports'] == ['127.0.0.1:3000:3000'] and svcs['uptime-kuma']['ports'] == ['127.0.0.1:3001:3001']
+    assert svcs['grafana']['environment']['GF_SMTP_ENABLED'] == 'true'
+    assert '${ALERT_EMAIL_TO}' in obs['grafana']['contact_points']
+    rules = yaml.safe_load(obs['grafana']['rules'])['groups'][0]['rules']
+    assert {r['uid'] for r in rules} == {'host-disk-high', 'host-memory-high', 'http-5xx-rate-high', 'container-restarts', 'log-error-spike'}
+    assert any(c['type'] == 'http' and c['url'] == 'https://legal.ease-ai.de/health/ready' for c in obs['uptime_checks'])
+    assert any(c['type'] == 'push' and 'backup-worm' in c['name'] for c in obs['uptime_checks'])
+    assert 'loki.process "redact"' in obs['app_alloy'] and 'prometheus.exporter.unix' in obs['app_alloy']
+    assert 'prometheus.exporter.postgres' not in obs['app_alloy'] and 'prometheus.exporter.postgres' in obs['db_alloy']
+    assert render_alloy_config(include_postgres=True) == obs['db_alloy']
+    assert render_stack(ws, env='prod')['compose']['services']['legal']['labels'] == {'ease.product': 'legal', 'ease.env': 'prod', 'ease.service': 'legal'}
+
+    key_b64, s3 = base64.urlsafe_b64encode(os.urandom(32)).decode('ascii'), _FakeS3()
+    with respx.mock(assert_all_called=False) as rs:
+        hb = rs.get('https://kuma.local/api/push/abc').mock(return_value=httpx.Response(200))
+        bkp = backup_worm('ease_core', 'ease-worm-nbg1', env='prod', key=key_b64, s3_client=s3,
+            dump_fn=lambda _: b'PGDMP', heartbeat_url='https://kuma.local/api/push/abc')
+        assert bkp['heartbeat_ok'] is True and hb.called
+        rs.get('https://kuma.local/api/push/fail').mock(return_value=httpx.Response(503))
+        bkp_fail = backup_worm('ease_core', 'ease-worm-nbg1', env='prod', key=key_b64, s3_client=s3,
+            dump_fn=lambda _: b'PGDMP', heartbeat_url='https://kuma.local/api/push/fail')
+        assert bkp_fail['heartbeat_ok'] is False and bkp_fail['key'] in s3.objs
