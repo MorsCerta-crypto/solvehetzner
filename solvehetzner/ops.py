@@ -45,15 +45,15 @@ loki.source.docker "ease" {
 
 loki.process "redact" {
   stage.replace {
-    expression = "(?i)(Bearer\\s+)[A-Za-z0-9._~+/=-]+"
-    replace    = "${1}[redacted]"
+    expression = "(?i)Bearer\\s+([A-Za-z0-9._~+/=-]+)"
+    replace    = "[redacted]"
   }
   stage.replace {
-    expression = "(?i)((?:password|secret|token|cookie|authorization)[\"']?\\s*[:=]\\s*[\"']?)([^\\s\"',;]+)"
-    replace    = "${1}[redacted]"
+    expression = "(?i)(?:password|secret|token|cookie|authorization)[\"']?\\s*[:=]\\s*[\"']?([^\\s\"',;]+)"
+    replace    = "[redacted]"
   }
   stage.replace {
-    expression = "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"
+    expression = "([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,})"
     replace    = "[redacted-email]"
   }
   forward_to = [loki.write.hetzner.receiver]
@@ -449,9 +449,9 @@ def _render_grafana_provisioning()->dict:
     ds = dict(apiVersion=1, datasources=[
         dict(name='VictoriaMetrics', uid='victoriametrics', type='prometheus', access='proxy', url='http://victoriametrics:8428', isDefault=True),
         dict(name='Loki', uid='loki', type='loki', access='proxy', url='http://loki:3100')])
-    cp = dict(apiVersion=1, contactPoints=[dict(orgId=1, name='ease-smtp',
-        receivers=[dict(uid='ease-smtp', type='email', settings=dict(addresses='${ALERT_EMAIL_TO}', singleEmail=True))])])
-    pol = dict(apiVersion=1, policies=[dict(orgId=1, receiver='ease-smtp', group_by=['alertname', 'product', 'env'],
+    cp = dict(apiVersion=1, contactPoints=[dict(orgId=1, name='ease-ntfy',
+        receivers=[dict(uid='ease-ntfy', type='webhook', settings=dict(url='${ALERT_NTFY_URL}', httpMethod='POST'))])])
+    pol = dict(apiVersion=1, policies=[dict(orgId=1, receiver='ease-ntfy', group_by=['alertname', 'product', 'env'],
         group_wait='30s', group_interval='5m', repeat_interval='4h')])
     rules = [_grafana_alert_rule('host-disk-high', 'Host disk usage > 80%', ds_uid='victoriametrics', threshold=80,
         expr='100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})'),
@@ -464,25 +464,23 @@ def _render_grafana_provisioning()->dict:
         _grafana_alert_rule('log-error-spike', 'Application error log spike', ds_uid='loki', threshold=20, for_dur='2m', severity='warning',
             expr='sum by (product) (count_over_time({product!=""} | json | level=~"error|critical" [5m]))')]
     grp = dict(apiVersion=1, groups=[dict(orgId=1, name='ease-baseline', folder='EASE', interval='1m', rules=rules)])
-    return {k: yaml.safe_dump(v, sort_keys=False) for k, v in dict(datasources=ds, contact_points=cp, policies=pol, rules=grp).items()}
+    files = {'datasources/ease.yaml': ds, 'alerting/contact_points.yaml': cp, 'alerting/policies.yaml': pol, 'alerting/rules.yaml': grp}
+    return {k: yaml.safe_dump(v, sort_keys=False) for k, v in files.items()}
 
 def render_obs_stack(workspace:str|Path, *, env:str='prod', bind_ip:str='10.24.0.250', product_ids:set[str]=None,
     include_stopped:bool=False)->dict:
-    "Render the dedicated nbg1 obs-1 Compose stack (Loki, VictoriaMetrics, Bugsink, Uptime Kuma, Grafana SMTP) and Uptime checks."
+    "Render the dedicated nbg1 obs-1 Compose stack (Loki, VictoriaMetrics, Bugsink, Uptime Kuma, Grafana ntfy) and Uptime checks."
     products = discover_products(workspace, product_ids=product_ids, include_stopped=include_stopped)
-    smtp_env = dict(GF_SMTP_ENABLED='true', GF_SMTP_HOST='${GF_SMTP_HOST}', GF_SMTP_USER='${GF_SMTP_USER:-}',
-        GF_SMTP_PASSWORD='${GF_SMTP_PASSWORD:-}', GF_SMTP_FROM_ADDRESS='${GF_SMTP_FROM_ADDRESS:-alerts@ease-ai.de}',
-        GF_SMTP_FROM_NAME='EASE Alerts')
     def _svc(image, port, vols, **kw):
         return dict(image=image, restart='unless-stopped', ports=[port], volumes=vols, networks=['obs-internal'], **kw)
     svcs = {'loki': _svc('grafana/loki:latest', f'{bind_ip}:3100:3100', ['loki_data:/loki'], command=['-config.file=/etc/loki/local-config.yaml']),
         'victoriametrics': _svc('victoriametrics/victoria-metrics:latest', f'{bind_ip}:8428:8428', ['vm_data:/storage'],
             command=['--storageDataPath=/storage', '--retentionPeriod=30d']),
         'bugsink': _svc('bugsink/bugsink:latest', f'{bind_ip}:8000:8000', ['bugsink_data:/data'], env_file=[f'./secrets/{env}/bugsink.env']),
-        'uptime-kuma': _svc('louislam/uptime-kuma:1', '127.0.0.1:3001:3001', ['uptime_kuma_data:/app/data']),
+        'uptime-kuma': _svc('louislam/uptime-kuma:1', f'{bind_ip}:3001:3001', ['uptime_kuma_data:/app/data']),
         'grafana': _svc('grafana/grafana:latest', '127.0.0.1:3000:3000',
             ['grafana_data:/var/lib/grafana', './grafana/provisioning:/etc/grafana/provisioning:ro'],
-            env_file=[f'./secrets/{env}/grafana.env'], environment=smtp_env)}
+            env_file=[f'./secrets/{env}/grafana.env'])}
     vols = dict(loki_data={}, vm_data={}, bugsink_data={}, uptime_kuma_data={}, grafana_data={})
     checks = [dict(name=f"{p['id']} ({env})", type='http', url=f"https://{_env_host(p['hostname'], env)}{p['health_path']}",
         interval=60, maxretries=2, expiryNotification=True) for p in products]

@@ -464,14 +464,16 @@ def test_obs_stack_alloy_and_backup_heartbeat(tmp_path):
     assert svcs['loki']['ports'] == ['10.24.0.250:3100:3100']
     assert svcs['victoriametrics']['ports'] == ['10.24.0.250:8428:8428']
     assert svcs['bugsink']['ports'] == ['10.24.0.250:8000:8000']
-    assert svcs['grafana']['ports'] == ['127.0.0.1:3000:3000'] and svcs['uptime-kuma']['ports'] == ['127.0.0.1:3001:3001']
-    assert svcs['grafana']['environment']['GF_SMTP_ENABLED'] == 'true'
-    assert '${ALERT_EMAIL_TO}' in obs['grafana']['contact_points']
-    rules = yaml.safe_load(obs['grafana']['rules'])['groups'][0]['rules']
+    assert svcs['grafana']['ports'] == ['127.0.0.1:3000:3000'] and svcs['uptime-kuma']['ports'] == ['10.24.0.250:3001:3001']
+    assert 'environment' not in svcs['grafana']
+    assert '${ALERT_NTFY_URL}' in obs['grafana']['alerting/contact_points.yaml'] and 'ease-ntfy' in obs['grafana']['alerting/policies.yaml']
+    assert 'datasources/ease.yaml' in obs['grafana'] and 'alerting/policies.yaml' in obs['grafana']
+    rules = yaml.safe_load(obs['grafana']['alerting/rules.yaml'])['groups'][0]['rules']
     assert {r['uid'] for r in rules} == {'host-disk-high', 'host-memory-high', 'http-5xx-rate-high', 'container-restarts', 'log-error-spike'}
     assert any(c['type'] == 'http' and c['url'] == 'https://legal.ease-ai.de/health/ready' for c in obs['uptime_checks'])
     assert any(c['type'] == 'push' and 'backup-worm' in c['name'] for c in obs['uptime_checks'])
-    assert 'loki.process "redact"' in obs['app_alloy'] and 'prometheus.exporter.unix' in obs['app_alloy']
+    assert 'loki.process "redact"' in obs['app_alloy'] and 'replace    = "[redacted]"' in obs['app_alloy'] and '${1}' not in obs['app_alloy']
+    assert 'prometheus.exporter.unix' in obs['app_alloy']
     assert 'prometheus.exporter.postgres' not in obs['app_alloy'] and 'prometheus.exporter.postgres' in obs['db_alloy']
     assert render_alloy_config(include_postgres=True) == obs['db_alloy']
     assert render_stack(ws, env='prod')['compose']['services']['legal']['labels'] == {'ease.product': 'legal', 'ease.env': 'prod', 'ease.service': 'legal'}
