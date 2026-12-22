@@ -408,7 +408,7 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
 def test_legal_graph_roles_and_startup(tmp_path):
     ws = tmp_path / 'ws'
     (ws / 'legal-doc' / 'ease').mkdir(parents=True)
-    (ws / 'legal-doc' / 'ease' / 'product.yaml').write_text(_PRODUCT_YAML + 'database:\n  worker_role: legal_worker\n')
+    (ws / 'legal-doc' / 'ease' / 'product.yaml').write_text(_PRODUCT_YAML + 'uses_legal_graph: true\ndatabase:\n  worker_role: legal_worker\n')
     (ws / 'legal-graph').mkdir(parents=True)
     (ws / 'legal-graph' / 'Dockerfile').write_text('FROM python:3.13-slim\nCMD ["legal-graph", "batch"]\n')
     stack = render_stack(ws, env='dev')
@@ -436,6 +436,19 @@ def test_legal_graph_roles_and_startup(tmp_path):
     assert 'LEGAL_GRAPH_DR_BUCKET=ease-dev-legal-graph-dr' in lg_env
     assert 'AWS_ACCESS_KEY_ID=gak' in lg_env and 'AWS_SECRET_ACCESS_KEY=gsk' in lg_env and 'AWS_ACCESS_KEY_ID=ak' not in lg_env
     assert (app_d / 'systemd' / 'legal-graph-batch.timer').is_file() and out['env'] == 'dev'
-    (ws / 'legal-doc' / 'ease' / 'product.yaml').write_text(_PRODUCT_YAML + 'lifecycle: {runtime: stopped}\n')
+    (ws / 'legal-doc' / 'ease' / 'product.yaml').write_text(_PRODUCT_YAML + 'uses_legal_graph: true\nlifecycle: {runtime: stopped}\n')
     paused = render_stack(ws, env='dev', include_stopped=True)['schedules']['legal-graph-batch']
     assert paused['paused'] and 'ConditionPathExists=/srv/ease/app/.legal-graph-batch.enabled' in paused['timer'] and 'OnCalendar=\n' in paused['timer']
+    # Second consumer (`steuer` with uses_legal_graph) keeps batch active even while `legal` is stopped
+    (ws / 'steuerberater-platform' / 'ease').mkdir(parents=True)
+    (ws / 'steuerberater-platform' / 'ease' / 'product.yaml').write_text(
+        'id: steuer\nhostname: steuer.ease-ai.de\nuses_legal_graph: true\nweb:\n  port: 8000\n  command: [steuer-cloud, serve]\n')
+    both = render_stack(ws, env='dev', include_stopped=True)
+    assert not both['schedules']['legal-graph-batch']['paused']
+    assert both['compose']['services']['steuer']['depends_on']['legal-graph-migrate'] == {'condition': 'service_completed_successfully'}
+    local_svcs = render_stack(ws, env='local')['compose']['services']
+    assert local_svcs['legal-graph']['profiles'] == ['all', 'legal', 'steuer']
+    out2 = prepare_remote_bootstrap(ws, tmp_path / 'bundle2', env='dev', pypi_hash='$2a$14$hash',
+        s3_access_key='ak', s3_secret_key='sk', include_stopped=True)
+    assert 'LEGAL_GRAPH_READ_URL=postgresql://legal_graph_reader:' in (tmp_path / 'bundle2' / 'app' / 'secrets' / 'dev' / 'steuer.env').read_text()
+    assert 'steuer' in out2['products']

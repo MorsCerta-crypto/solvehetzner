@@ -144,7 +144,7 @@ def render_init_db_sql(products:list[dict], creds:dict)->str:
             exts = list((p.get('database') or {}).get('extensions') or [])
             extra_roles = [r for k, r in roles.items() if k != 'migration_role']
             dbs.append((db_name, roles['migration_role'], extra_roles, exts))
-    if any(p['id'] == 'legal' for p in products): dbs.append(('legal_graph', 'legal_graph', [], ['pg_trgm']))
+    if any(p.get('uses_legal_graph') for p in products): dbs.append(('legal_graph', 'legal_graph', [], ['pg_trgm']))
     for role in sorted(all_roles):
         pw = role_pws.get(role) or creds['postgres_password']
         lines.append(f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_sql_lit(role)}) THEN CREATE ROLE {_sql_ident(role)} LOGIN PASSWORD {_sql_lit(pw)} NOSUPERUSER NOBYPASSRLS; END IF; END $$;")
@@ -545,11 +545,8 @@ def _pg_url(role:str, pw:str, db:str, host:str='postgres', port:int=5432)->str:
 
 def _product_extra_env(pid:str, creds:dict, role_pws:dict, *, db_host:str='postgres', env:str='local')->dict:
     toks, is_local = creds['service_tokens'], env == 'local'
-    if pid == 'legal':
-        lg_read = _pg_url('legal_graph_reader', role_pws['legal_graph_reader'], 'legal_graph', host=db_host)
-        return dict(LEGAL_GRAPH_DATABASE_URL=lg_read, LEGAL_GRAPH_READ_URL=lg_read, WORKER_GRAPH_READ_URL=lg_read,
-            EASE_EMAIL_WEBHOOK_SECRET=creds['mail_webhook_secret'])
-    by_pid = {'excel': dict(NBAGENT_SANDBOX_BACKEND='local', EASE_LOCAL_SANDBOX_MODE='local') if is_local else {},
+    by_pid = {'legal': dict(EASE_EMAIL_WEBHOOK_SECRET=creds['mail_webhook_secret']),
+        'excel': dict(NBAGENT_SANDBOX_BACKEND='local', EASE_LOCAL_SANDBOX_MODE='local') if is_local else {},
         'plan3d': dict(NBAGENT_SANDBOX_BACKEND='safepyrun', EASE_LOCAL_SANDBOX_MODE='local') if is_local else {},
         'zuschlag': dict(SESSION_SECRET=creds['app_session_secret'], START_ACTION_TOKEN_SECRET=creds['start_action_token_secret']),
         'steuer': dict(STEUER_MASTER_KEY=creds['steuer_master_key']),
@@ -607,6 +604,9 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
         common.update(MISTRAL_BASE_URL='http://llm-mock:8090/v1', MISTRAL_API_KEY='local-mock-token',
             LLM_BASE_URL='http://llm-mock:8090/v1', LLM_API_KEY='local-mock-token')
     common.update(_product_extra_env(pid, creds, role_pws, db_host=db_host, env=env))
+    if p.get('uses_legal_graph'):
+        lg_read = _pg_url('legal_graph_reader', role_pws['legal_graph_reader'], 'legal_graph', host=db_host)
+        common.update(LEGAL_GRAPH_DATABASE_URL=lg_read, LEGAL_GRAPH_READ_URL=lg_read, WORKER_GRAPH_READ_URL=lg_read)
     rt_url = _pg_url(roles['runtime_role'], role_pws[roles['runtime_role']], db_name, host=db_host)
     mig_url = _pg_url(roles['migration_role'], role_pws[roles['migration_role']], db_name, host=db_host)
     if pid == 'core':
@@ -716,7 +716,7 @@ dkim_alignment = "relaxed"
         HETZNER_WORM_S3_ENDPOINT='http://s3:8333', AWS_ACCESS_KEY_ID=creds['s3_access_key'],
         AWS_SECRET_ACCESS_KEY=creds['s3_secret_key'], EASE_BACKUP_ENCRYPTION_KEY=creds['backup_key'],
         EASE_WORM_BUCKET='ease-local-worm-backups'))
-    if any(p['id'] == 'legal' for p in products):
+    if any(p.get('uses_legal_graph') for p in products):
         _write_legal_graph_envs(env_dir, role_pws, env='local', db_host='postgres', s3_ep='http://s3:8333',
             s3_ak=creds['s3_access_key'], s3_sk=creds['s3_secret_key'], dr_ep='http://s3:8333', dr_region='fsn1')
     if (ws / 'sandbox-fleet-manager').is_dir():
@@ -819,7 +819,7 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
         DATABASE_URL=relay_db, EASE_MAIL_RELAY_CONFIG='/etc/ease/mail-relay.toml', LEGAL_EMAIL_WEBHOOK_SECRET=creds['mail_webhook_secret']))
     _write_env(env_dir / 'ease-mail-relay-migrate.env', dict(EASE_ENVIRONMENT=env, DATABASE_URL=relay_db))
     if not (app_dir / 'mail-relay.toml').is_file(): (app_dir / 'mail-relay.toml').write_text('version = 1\nmailboxes = []\n')
-    if any(p['id'] == 'legal' for p in products):
+    if any(p.get('uses_legal_graph') for p in products):
         gak = graph_s3_access_key or os.environ.get('LEGAL_GRAPH_S3_ACCESS_KEY', '')
         gsk = graph_s3_secret_key or os.environ.get('LEGAL_GRAPH_S3_SECRET_KEY', '')
         _write_legal_graph_envs(env_dir, role_pws, env=env, db_host=db_host, s3_ep='https://fsn1.your-objectstorage.com',

@@ -58,6 +58,13 @@ def _uses_clamav(data:dict)->bool:
     names.extend((data.get('application_runtime') or {}).get('required_env') or [])
     return any('CLAMAV' in str(n).upper() for n in names)
 
+def _uses_legal_graph(data:dict)->bool:
+    if data.get('uses_legal_graph'): return True
+    names = list((data.get('web') or {}).get('secret_names') or []) + list((data.get('web') or {}).get('environment_names') or [])
+    for w in data.get('workers') or []: names.extend(list(w.get('secret_names') or []) + list(w.get('environment_names') or []))
+    names.extend((data.get('secrets') or {}).keys())
+    return any('LEGAL_GRAPH' in str(n).upper() or str(n).upper() == 'WORKER_GRAPH_READ_URL' for n in names)
+
 def discover_products(workspace:str|Path, *, product_ids:set[str]=None, include_stopped:bool=False, always_include_core:bool=False)->list[dict]:
     "Discover deployable products from */ease/product.yaml manifests in a workspace."
     ws, items = Path(workspace), []
@@ -68,11 +75,11 @@ def discover_products(workspace:str|Path, *, product_ids:set[str]=None, include_
         if product_ids and pid not in product_ids and not (always_include_core and pid == 'core'): continue
         if not include_stopped and data.get('lifecycle', {}).get('runtime') == 'stopped': continue
         repo_dir = mf.parent.parent
-        items.append(dict(id=pid, name=data.get('name', pid), kind=data.get('kind', 'product'), repo_dir=repo_dir,
-            manifest_path=mf, dockerfile=_find_dockerfile(repo_dir), hostname=data.get('hostname', f'{pid}.ease-ai.de'),
-            port=int(web.get('port', 8080)), health_path=web.get('health_path', '/health/ready'), web=web,
-            workers=list(data.get('workers') or []), database=db, storage=data.get('storage') or {},
-            uses_clamav=_uses_clamav(data), stopped=data.get('lifecycle', {}).get('runtime') == 'stopped', raw=data))
+        items.append(dict(id=pid, name=data.get('name', pid), kind=data.get('kind', 'product'), repo_dir=repo_dir, manifest_path=mf,
+            dockerfile=_find_dockerfile(repo_dir), hostname=data.get('hostname', f'{pid}.ease-ai.de'), port=int(web.get('port', 8080)),
+            health_path=web.get('health_path', '/health/ready'), web=web, workers=list(data.get('workers') or []), database=db,
+            storage=data.get('storage') or {}, uses_clamav=_uses_clamav(data), uses_legal_graph=_uses_legal_graph(data),
+            stopped=data.get('lifecycle', {}).get('runtime') == 'stopped', raw=data))
     return items
 
 def _worker_env_file(env_dir:str, pid:str, worker:dict)->str:
@@ -184,7 +191,7 @@ def _product_deps(p:dict, env:str, has_core:bool, has_lg:bool)->dict:
         deps = {'zitadel': dict(condition='service_healthy')} if is_core else ({'core': dict(condition='service_healthy')} if has_core else {})
         if env == 'dev' and is_core: deps['mailpit'] = dict(condition='service_healthy')
     if p['uses_clamav']: deps['clamav'] = dict(condition='service_healthy')
-    if pid == 'legal' and has_lg: deps['legal-graph-migrate'] = dict(condition='service_completed_successfully')
+    if p.get('uses_legal_graph') and has_lg: deps['legal-graph-migrate'] = dict(condition='service_completed_successfully')
     return deps
 
 def _render_worker_services(p:dict, img:str, env_dir:str, env:str)->dict:
@@ -238,7 +245,7 @@ def _render_product_services(p:dict, *, env:str, is_local:bool, env_dir:str, reg
     return svcs, (host, pid, port)
 
 def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_url:str, auth_host:str,
-    domain:str, clamav_pids:list, has_lg:bool)->tuple[dict, dict, list]:
+    domain:str, clamav_pids:list, lg_pids:list)->tuple[dict, dict, list]:
     is_local = env == 'local'
     caddy_vols = ['./Caddyfile:/etc/caddy/Caddyfile:ro', 'caddy_data:/data', 'caddy_config:/config'] + (['./certs:/certs:ro'] if is_local else [])
     caddy_aliases = [auth_host, _env_host(f'mail.{domain}', 'local'), _env_host(f's3.{domain}', 'local')] if is_local else []
@@ -293,7 +300,7 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
             _apply_local_ca(services['zitadel'])
             services['mailpit'] = _mailpit_svc(env_dir)
             volumes['mailpit_data'] = {}
-    if has_lg:
+    if lg_pids:
         lg_img = 'ease-local/legal-graph:latest' if is_local else f'${{{_image_env_var("legal-graph")}:-{registry}/legal-graph:latest}}'
         lg_mig = dict(image=lg_img, restart='no', command=['legal-graph', 'migrate'],
             env_file=[f'{env_dir}/legal-graph-migrate.env'], networks=['ease-internal'], healthcheck=dict(disable=True))
@@ -302,10 +309,11 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
             depends_on={'legal-graph-migrate': dict(condition='service_completed_successfully')})
         volumes['legal_graph_raw'] = {}
         if is_local:
-            lg_mig.update(extra_hosts=['host.docker.internal:host-gateway'], profiles=['legal', 'all'],
+            lg_profs = sorted(set(lg_pids) | {'all'})
+            lg_mig.update(extra_hosts=['host.docker.internal:host-gateway'], profiles=lg_profs,
                 depends_on={'bootstrap-db': dict(condition='service_completed_successfully')})
             lg.update(build=_local_build(ws / 'legal-graph', _find_dockerfile(ws / 'legal-graph'), wh_url),
-                extra_hosts=['host.docker.internal:host-gateway'], profiles=['legal', 'all'])
+                extra_hosts=['host.docker.internal:host-gateway'], profiles=lg_profs)
             _apply_local_ca(lg_mig)
             _apply_local_ca(lg)
         services['legal-graph-migrate'] = lg_mig
@@ -346,10 +354,11 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
     products = discover_products(ws, product_ids=product_ids, include_stopped=include_stopped, always_include_core=is_local)
     rendered = [p['id'] for p in products]
     has_core, has_kanzlei = 'core' in rendered, 'kanzlei' in rendered
-    legal_prod = next((p for p in products if p['id'] == 'legal'), None)
-    has_lg = legal_prod is not None and _find_dockerfile(ws / 'legal-graph') is not None
+    lg_prods = [p for p in products if p['uses_legal_graph']]
+    lg_pids = [p['id'] for p in lg_prods] if _find_dockerfile(ws / 'legal-graph') is not None else []
+    has_lg = bool(lg_pids)
     services, volumes, caddy_aliases = _render_infra_services(ws, env=env, env_dir=env_dir, registry=registry,
-        wh_url=wh_url, auth_host=auth_host, domain=domain, clamav_pids=[p['id'] for p in products if p['uses_clamav']], has_lg=has_lg)
+        wh_url=wh_url, auth_host=auth_host, domain=domain, clamav_pids=[p['id'] for p in products if p['uses_clamav']], lg_pids=lg_pids)
     routes = []
     for p in products:
         psvcs, route = _render_product_services(p, env=env, is_local=is_local, env_dir=env_dir, registry=registry,
@@ -360,7 +369,7 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
     if is_local and has_kanzlei: caddy_aliases.append(_env_host(f'sites.{domain}', env))
     caddyfile = _render_caddyfile(env, auth_host, pypi_host, routes, has_kanzlei, domain)
     compose = dict(services=services, networks={'ease-internal': dict(driver='bridge')}, volumes=volumes)
-    schedules = {'legal-graph-batch': _render_legal_graph_schedule(bool(legal_prod['stopped']))} if has_lg else {}
+    schedules = {'legal-graph-batch': _render_legal_graph_schedule(all(p['stopped'] for p in lg_prods))} if has_lg else {}
     return dict(env=env, products=rendered, compose=compose, caddyfile=caddyfile, alloy=_ALLOY_CFG,
         pypi_proxy=Path(__file__).with_name('pypi_proxy.py').read_text(), schedules=schedules)
 
