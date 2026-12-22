@@ -399,7 +399,11 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert 'ensure_smtp' in (app_d / 'bootstrap_zitadel.py').read_text() and '/admin/v1/smtp' in (app_d / 'bootstrap_zitadel.py').read_text()
     assert 'steuer_privacy:' in (app_d / 'secrets' / 'dev' / 'steuer-worker-encrypted-documents.env').read_text()
     prod_out = prepare_remote_bootstrap(ws, tmp_path / 'bundle-prod', env='prod', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
-    assert 'EASE_EMAIL_PROVIDER=lettermint' in (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'steuer.env').read_text()
+    prod_st = (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'steuer.env').read_text()
+    prod_cw = (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'core-worker.env').read_text()
+    assert 'EASE_EMAIL_PROVIDER=lettermint' in prod_st and 'EASE_EMAIL_SENDER=noreply@mail.ease-ai.de' in prod_st
+    assert 'EASE_EMAIL_EXTERNAL_SENDER=noreply@notify.ease-ai.de' in prod_st and 'EASE_EMAIL_INBOUND_DOMAIN=reply.ease-ai.de' in prod_st
+    assert 'EASE_EMAIL_INGRESS_SECRET=' in prod_cw
     assert not (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'mailpit.env').exists() and prod_out['env'] == 'prod'
     db_comp = (db_d / 'compose.yaml').read_text()
     assert 'image: postgres:17' in db_comp and 'pgvector' not in db_comp
