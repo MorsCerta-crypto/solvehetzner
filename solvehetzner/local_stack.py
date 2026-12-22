@@ -563,14 +563,20 @@ def _worker_extra_env(pid:str, roles:dict, role_pws:dict, db_name:str, w_role:st
     if pid == 'visual-editing': return dict(EASE_RECONCILE_TOKEN=creds['service_tokens']['visual-editing-reconcile'])
     return {}
 
-def _write_legal_graph_envs(env_dir:Path, role_pws:dict, *, env:str, db_host:str, s3_ep:str, s3_ak:str, s3_sk:str, dr_ep:str, dr_region:str):
+def _write_legal_graph_envs(env_dir:Path, role_pws:dict, *, env:str, db_host:str, s3_ep:str, s3_ak:str, s3_sk:str, dr_ep:str, dr_region:str,
+    approvals_src:Path=None, approvals_dst:Path=None):
     mig_url = _pg_url('legal_graph', role_pws['legal_graph'], 'legal_graph', host=db_host)
     imp_url = _pg_url('legal_graph_importer', role_pws['legal_graph_importer'], 'legal_graph', host=db_host)
     _write_env(env_dir / 'legal-graph-migrate.env', dict(EASE_ENVIRONMENT=env, DATABASE_URL=mig_url, LEGAL_GRAPH_MIGRATION_URL=mig_url))
-    _write_env(env_dir / 'legal-graph.env', dict(EASE_ENVIRONMENT=env, DATABASE_URL=imp_url, LEGAL_GRAPH_IMPORT_URL=imp_url,
+    lg_env = dict(EASE_ENVIRONMENT=env, DATABASE_URL=imp_url, LEGAL_GRAPH_IMPORT_URL=imp_url,
         LEGAL_GRAPH_RAW='/graph-raw', LEGAL_GRAPH_S3_ENDPOINT=s3_ep, LEGAL_GRAPH_S3_BUCKET=f'ease-{env}-legal-graph',
         LEGAL_GRAPH_DR_ENDPOINT=dr_ep, LEGAL_GRAPH_DR_REGION=dr_region, LEGAL_GRAPH_DR_BUCKET=f'ease-{env}-legal-graph-dr',
-        AWS_ACCESS_KEY_ID=s3_ak, AWS_SECRET_ACCESS_KEY=s3_sk))
+        AWS_ACCESS_KEY_ID=s3_ak, AWS_SECRET_ACCESS_KEY=s3_sk)
+    if approvals_src and approvals_src.is_dir() and approvals_dst is not None:
+        shutil.copytree(approvals_src, approvals_dst, dirs_exist_ok=True)
+        lg_env.update(LEGAL_GRAPH_APPROVALS='/etc/ease/legal-graph-approvals', LEGAL_GRAPH_FG_OLDP='1',
+            LEGAL_GRAPH_BMF_URL='https://www.bundesfinanzministerium.de/Web/DE/Service/Publikationen/BMF_Schreiben/bmf_schreiben.html')
+    _write_env(env_dir / 'legal-graph.env', lg_env)
 
 def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:str, *, env:str='local',
     db_host:str='postgres', s3_ep:str=None, s3_access_key:str=None, s3_secret_key:str=None):
@@ -711,7 +717,8 @@ dkim_alignment = "relaxed"
         EASE_WORM_BUCKET='ease-local-worm-backups'))
     if any(p.get('uses_legal_graph') for p in products):
         _write_legal_graph_envs(env_dir, role_pws, env='local', db_host='postgres', s3_ep='http://s3:8333',
-            s3_ak=creds['s3_access_key'], s3_sk=creds['s3_secret_key'], dr_ep='http://s3:8333', dr_region='fsn1')
+            s3_ak=creds['s3_access_key'], s3_sk=creds['s3_secret_key'], dr_ep='http://s3:8333', dr_region='fsn1',
+            approvals_src=ws / 'legal-graph' / 'approvals', approvals_dst=sdir / 'legal-graph-approvals')
     if (ws / 'sandbox-fleet-manager').is_dir():
         _write_env(env_dir / 'sandbox-fleet.env', dict(SANDBOX_FLEET_API_TOKEN=secrets.token_hex(24), EASE_ENVIRONMENT='local'))
     for p in products:
@@ -816,7 +823,8 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
         gak = graph_s3_access_key or os.environ.get('LEGAL_GRAPH_S3_ACCESS_KEY', '')
         gsk = graph_s3_secret_key or os.environ.get('LEGAL_GRAPH_S3_SECRET_KEY', '')
         _write_legal_graph_envs(env_dir, role_pws, env=env, db_host=db_host, s3_ep='https://fsn1.your-objectstorage.com',
-            s3_ak=gak, s3_sk=gsk, dr_ep='https://nbg1.your-objectstorage.com', dr_region='nbg1')
+            s3_ak=gak, s3_sk=gsk, dr_ep='https://nbg1.your-objectstorage.com', dr_region='nbg1',
+            approvals_src=ws / 'legal-graph' / 'approvals', approvals_dst=app_dir / 'legal-graph-approvals')
     for name, sched in (stack.get('schedules') or {}).items():
         sdir = app_dir / 'systemd'
         sdir.mkdir(exist_ok=True)

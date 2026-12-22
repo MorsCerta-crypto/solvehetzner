@@ -369,7 +369,8 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
         lg_mig = dict(image=lg_img, restart='no', command=['legal-graph', 'migrate'],
             env_file=[f'{env_dir}/legal-graph-migrate.env'], networks=['ease-internal'], healthcheck=dict(disable=True))
         lg = dict(image=lg_img, restart='no', command=['legal-graph', 'batch', '--limit', '20'], env_file=[f'{env_dir}/legal-graph.env'],
-            volumes=['legal_graph_raw:/graph-raw'], networks=['ease-internal'], healthcheck=dict(disable=True),
+            volumes=['legal_graph_raw:/graph-raw'] + (['./legal-graph-approvals:/etc/ease/legal-graph-approvals:ro'] if (ws / 'legal-graph' / 'approvals').is_dir() else []),
+            networks=['ease-internal'], healthcheck=dict(disable=True),
             depends_on={'legal-graph-migrate': dict(condition='service_completed_successfully')})
         volumes['legal_graph_raw'] = {}
         if is_local:
