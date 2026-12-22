@@ -72,6 +72,11 @@ prometheus.scrape "host" {
   forward_to = [prometheus.remote_write.hetzner.receiver]
 }
 
+prometheus.scrape "llm_relay" {
+  targets    = [{"__address__" = "ease-llm-relay:8095"}]
+  forward_to = [prometheus.remote_write.hetzner.receiver]
+}
+
 prometheus.remote_write "hetzner" {
   endpoint {
     url = sys.env("HETZNER_METRICS_PUSH_URL")
@@ -453,8 +458,9 @@ def _render_grafana_provisioning()->dict:
         receivers=[dict(uid='ease-ntfy', type='webhook', settings=dict(url='${ALERT_NTFY_URL}', httpMethod='POST'))])])
     pol = dict(apiVersion=1, policies=[dict(orgId=1, receiver='ease-ntfy', group_by=['alertname', 'product', 'env'],
         group_wait='30s', group_interval='5m', repeat_interval='4h')])
-    rules = [_grafana_alert_rule('host-disk-high', 'Host disk usage > 80%', ds_uid='victoriametrics', threshold=80,
-        expr='100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})'),
+    rules = [
+        _grafana_alert_rule('host-disk-high', 'Host disk usage > 80%', ds_uid='victoriametrics', threshold=80,
+            expr='100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})'),
         _grafana_alert_rule('host-memory-high', 'Host memory usage > 85%', ds_uid='victoriametrics', threshold=85,
             expr='100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)'),
         _grafana_alert_rule('http-5xx-rate-high', 'HTTP 5xx rate > 1%', ds_uid='loki', threshold=1,
@@ -462,7 +468,11 @@ def _render_grafana_provisioning()->dict:
         _grafana_alert_rule('container-restarts', 'Container restart loop detected', ds_uid='loki', threshold=3, for_dur='2m',
             expr='sum by (service) (count_over_time({service!=""} |~ "(?i)(OOMKilled|exited with code|Application startup complete)" [10m]))'),
         _grafana_alert_rule('log-error-spike', 'Application error log spike', ds_uid='loki', threshold=20, for_dur='2m', severity='warning',
-            expr='sum by (product) (count_over_time({product!=""} | json | level=~"error|critical" [5m]))')]
+            expr='sum by (product) (count_over_time({product!=""} | json | level=~"error|critical" [5m]))'),
+        _grafana_alert_rule('llm-budget-70', 'LLM monthly budget > 70%', ds_uid='victoriametrics', threshold=0.7, severity='warning', expr='ease_llm_relay_budget_ratio'),
+        _grafana_alert_rule('llm-budget-85', 'LLM monthly budget > 85%', ds_uid='victoriametrics', threshold=0.85, severity='critical', expr='ease_llm_relay_budget_ratio'),
+        _grafana_alert_rule('llm-rate-limit-spike', 'LLM relay rate-limit spike', ds_uid='victoriametrics', threshold=5, for_dur='2m', severity='warning',
+            expr='sum by (provider) (increase(ease_llm_relay_rate_limited_total[5m]))')]
     grp = dict(apiVersion=1, groups=[dict(orgId=1, name='ease-baseline', folder='EASE', interval='1m', rules=rules)])
     files = {'datasources/ease.yaml': ds, 'alerting/contact_points.yaml': cp, 'alerting/policies.yaml': pol, 'alerting/rules.yaml': grp}
     return {k: yaml.safe_dump(v, sort_keys=False) for k, v in files.items()}

@@ -581,7 +581,8 @@ def _write_legal_graph_envs(env_dir:Path, role_pws:dict, *, env:str, db_host:str
             LEGAL_GRAPH_BMF_URL='https://www.bundesfinanzministerium.de/Web/DE/Service/Publikationen/BMF_Schreiben/bmf_schreiben.html')
     _write_env(env_dir / 'legal-graph.env', lg_env)
 
-def _write_llm_relay_files(app_dir:Path, env_dir:Path, products:list[dict], creds:dict, *, env:str, db_host:str, llm_mode:str='live'):
+def _write_llm_relay_files(app_dir:Path, env_dir:Path, products:list[dict], creds:dict, *, env:str, db_host:str,
+    llm_mode:str='live', limits:dict=None):
     llm_db = _pg_url('ease_llm_relay', creds['role_passwords']['ease_llm_relay'], 'ease_llm_relay', host=db_host)
     relay_env = dict(EASE_ENVIRONMENT=env, DATABASE_URL=llm_db, EASE_LLM_RELAY_CONFIG='/etc/ease/llm-relay.json')
     if llm_mode == 'mock':
@@ -594,7 +595,9 @@ def _write_llm_relay_files(app_dir:Path, env_dir:Path, products:list[dict], cred
         relay_env[env_key] = creds['llm_relay_tokens'][pid]
         eur = ((p.get('raw') or {}).get('budget') or {}).get('model_monthly_eur')
         prods_cfg[pid] = dict(token_env=env_key, monthly_eur=None if eur is None else float(eur))
-    (app_dir / 'llm-relay.json').write_text(json.dumps(dict(products=prods_cfg, limits={}), indent=2) + '\n')
+    raw_lim = os.getenv('EASE_LLM_RELAY_LIMITS_JSON', '').strip()
+    lim_cfg = limits if limits is not None else (json.loads(raw_lim) if raw_lim else {})
+    (app_dir / 'llm-relay.json').write_text(json.dumps(dict(products=prods_cfg, limits=lim_cfg), indent=2) + '\n')
     _write_env(env_dir / 'llm-relay.env', relay_env)
     if env != 'local': _write_env(env_dir / 'ease-llm-relay-migrate.env', dict(EASE_ENVIRONMENT=env, DATABASE_URL=llm_db))
 
@@ -638,7 +641,7 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
         _write_env(env_dir / 'core.env', common | core_extra)
         _write_env(env_dir / 'core-migrate.env', dict(DATABASE_MIGRATION_URL=mig_url, EASE_DATABASE_URL=mig_url))
         _write_env(env_dir / 'core-worker.env', common | dict(EASE_DATABASE_URL=rt_url, EASE_ZITADEL_BASE_URL=auth_url,
-            EASE_EMAIL_INGRESS_SECRET=creds['mail_webhook_secret']))
+            EASE_EMAIL_INGRESS_SECRET=creds['mail_webhook_secret'], EASE_LLM_PRIORITY='batch'))
         return
     web_env = common | dict(DATABASE_URL=rt_url, EASE_SERVICE_TOKEN=creds['service_tokens'][pid],
         OIDC_CLIENT_ID='pending-bootstrap', OIDC_CLIENT_SECRET='pending-bootstrap')
@@ -658,7 +661,7 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
         if not w.get('id'): continue
         w_role = roles.get('privacy_role') if 'privacy' in w['id'] else roles.get('worker_role', roles['runtime_role'])
         w_url, w_tok = _pg_url(w_role, role_pws[w_role], db_name, host=db_host), creds['service_tokens'][f"{pid}-{w['id']}"]
-        w_env = common | dict(DATABASE_URL=w_url, EASE_PRIVACY_DATABASE_URL=w_url,
+        w_env = common | dict(DATABASE_URL=w_url, EASE_PRIVACY_DATABASE_URL=w_url, EASE_LLM_PRIORITY='batch',
             EASE_WORKER_SERVICE_TOKEN=w_tok, EASE_PRIVACY_SERVICE_TOKEN=w_tok, EASE_WORKER_TOKEN=w_tok)
         w_env.update(_worker_extra_env(pid, roles, role_pws, db_name, w_role, w_url, creds, db_host=db_host))
         w_fname = f"{pid}-{w['environment_file_suffix']}.env" if w.get('environment_file_suffix') else f"{pid}-worker-{w['id']}.env"

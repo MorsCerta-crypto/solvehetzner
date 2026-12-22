@@ -314,6 +314,10 @@ def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
     assert core_env['S3_REGION'] == 'fsn1' and core_env['MISTRAL_BASE_URL'] == 'http://ease-llm-relay:8095/mistral/v1'
     assert core_env['VERTEX_AI_BASE_URL'] == 'http://ease-llm-relay:8095/vertex'
     assert 'MISTRAL_UPSTREAM_URL=http://llm-mock:8090/v1' in (sdir / 'env' / 'llm-relay.env').read_text()
+    assert 'EASE_LLM_PRIORITY=batch' in (sdir / 'env' / 'core-worker.env').read_text()
+    assert 'EASE_LLM_PRIORITY=batch' in (sdir / 'env' / 'steuer-worker-encrypted-documents.env').read_text()
+    assert 'EASE_LLM_PRIORITY' not in core_env
+    assert 'prometheus.scrape "llm_relay"' in (sdir / 'config.alloy').read_text()
     llm_cfg = json.loads((sdir / 'llm-relay.json').read_text())
     assert llm_cfg['products']['steuer']['monthly_eur'] == 25.0 and llm_cfg['products']['steuer']['token_env'] == 'LLM_RELAY_TOKEN_STEUER'
     assert 'IONOS_AI_BASE_URL' not in core_env and 'IONOS_API_TOKEN' not in core_env
@@ -482,7 +486,8 @@ def test_obs_stack_alloy_and_backup_heartbeat(tmp_path):
     assert '${ALERT_NTFY_URL}' in obs['grafana']['alerting/contact_points.yaml'] and 'ease-ntfy' in obs['grafana']['alerting/policies.yaml']
     assert 'datasources/ease.yaml' in obs['grafana'] and 'alerting/policies.yaml' in obs['grafana']
     rules = yaml.safe_load(obs['grafana']['alerting/rules.yaml'])['groups'][0]['rules']
-    assert {r['uid'] for r in rules} == {'host-disk-high', 'host-memory-high', 'http-5xx-rate-high', 'container-restarts', 'log-error-spike'}
+    assert {r['uid'] for r in rules} == {'host-disk-high', 'host-memory-high', 'http-5xx-rate-high', 'container-restarts',
+        'log-error-spike', 'llm-budget-70', 'llm-budget-85', 'llm-rate-limit-spike'}
     assert any(c['type'] == 'http' and c['url'] == 'https://legal.ease-ai.de/health/ready' for c in obs['uptime_checks'])
     assert any(c['type'] == 'push' and 'backup-worm' in c['name'] for c in obs['uptime_checks'])
     assert 'loki.process "redact"' in obs['app_alloy'] and 'replace    = "[redacted]"' in obs['app_alloy'] and '${1}' not in obs['app_alloy']
