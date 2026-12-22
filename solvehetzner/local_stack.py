@@ -396,13 +396,11 @@ async def register_services(store, cfg, creds, registered):
             tok = tokens.get(f'{pid}-{wid}')
             if not (wid and tok): continue
             if 'privacy' in wid: scopes = ['privacy:execute', 'privacy:journal']
-            elif pid == 'rac': scopes = ['jobs', 'email:external', 'privacy:execute', 'privacy:journal', f'health:report:{wid}']
-            else: scopes = ['jobs', 'email:external', f'health:report:{wid}']
+            else:
+                scopes = ['jobs', 'email:external', f'health:report:{wid}']
+                if 'EASE_PRIVACY_SERVICE_TOKEN' in (w.get('secret_names') or []):
+                    scopes += ['privacy:execute', 'privacy:journal']
             await store.register_service(f'local-{pid}-{wid}', pid, tok, cid, scopes)
-        for extra_k, scopes in (('rac-privacy', ['privacy:execute', 'privacy:journal']),
-            ('rac-reconcile', ['usage', 'jobs']), ('rac-notify', ['email', 'email:external'])):
-            if pid == 'rac' and tokens.get(extra_k):
-                await store.register_service(f'local-{extra_k}', pid, tokens[extra_k], cid, scopes)
         for target_pid, extra_k, scopes in (('webagent', 'webagent-reconcile', ['usage', 'jobs']),
             ('visual-editing', 'visual-editing-email', ['email', 'email:external']),
             ('visual-editing', 'visual-editing-reconcile', ['usage', 'jobs'])):
@@ -505,8 +503,7 @@ def _load_or_create_creds(path:Path, products:list[dict])->dict:
         tokens.setdefault(p['id'], secrets.token_hex(24))
         for w in p['workers']:
             if w.get('id'): tokens.setdefault(f"{p['id']}-{w['id']}", secrets.token_hex(24))
-    for k in ('rac-privacy', 'rac-reconcile', 'rac-notify', 'webagent-reconcile', 'visual-editing-email', 'visual-editing-reconcile'):
-        tokens.setdefault(k, secrets.token_hex(24))
+    for k in ('webagent-reconcile', 'visual-editing-email', 'visual-editing-reconcile'): tokens.setdefault(k, secrets.token_hex(24))
     user_pws = creds.setdefault('user_passwords', {})
     for role in _DEFAULT_ROLES: user_pws.setdefault(role, f'LocalEase!{secrets.token_hex(6)}')
     path.write_text(json.dumps(creds, indent=2) + '\n')
@@ -562,13 +559,9 @@ def _worker_extra_env(pid:str, roles:dict, role_pws:dict, db_name:str, w_role:st
     priv_role = roles.get('privacy_role', w_role)
     priv_url = _pg_url(priv_role, role_pws[priv_role], db_name, host=db_host)
     if pid == 'legal': return dict(WORKER_DATABASE_URL=w_url, EASE_WRITER_DATABASE_URL=w_url)
-    if pid in ('steuer', 'immowert'): return dict(DATABASE_PRIVACY_URL=priv_url)
+    if pid in ('steuer', 'immowert', 'rac'): return dict(DATABASE_PRIVACY_URL=priv_url)
     if pid == 'visual-editing': return dict(EASE_RECONCILE_TOKEN=creds['service_tokens']['visual-editing-reconcile'])
-    if pid != 'rac': return {}
-    return dict(RAC_WORKER_DATABASE_URL=w_url, RAC_PRIVACY_DATABASE_URL=priv_url, EASE_WRITER_DATABASE_URL=w_url,
-        EASE_PRIVACY_TOKEN=creds['service_tokens']['rac-privacy'],
-        EASE_RESERVATION_RECONCILIATION_TOKEN=creds['service_tokens']['rac-reconcile'],
-        EASE_NOTIFICATION_MAINTENANCE_TOKEN=creds['service_tokens']['rac-notify'])
+    return {}
 
 def _write_legal_graph_envs(env_dir:Path, role_pws:dict, *, env:str, db_host:str, s3_ep:str, s3_ak:str, s3_sk:str, dr_ep:str, dr_region:str):
     mig_url = _pg_url('legal_graph', role_pws['legal_graph'], 'legal_graph', host=db_host)
@@ -630,7 +623,7 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
             web_env.update(WEBSITE_LEGAL_REVIEWED='true', WEBSITE_LEGAL_DOCUMENTS=json.dumps(legal_docs, separators=(',', ':')))
     _write_env(env_dir / f'{pid}.env', web_env)
     mig_env = dict(DATABASE_MIGRATION_URL=mig_url, DATABASE_URL=mig_url, EASE_ENVIRONMENT=env)
-    if pid in ('steuer', 'visual-editing', 'immowert'): mig_env['DATABASE_ADMIN_URL'] = _pg_url('postgres', creds['postgres_password'], db_name, host=db_host)
+    if pid in ('steuer', 'visual-editing', 'immowert', 'rac'): mig_env['DATABASE_ADMIN_URL'] = _pg_url('postgres', creds['postgres_password'], db_name, host=db_host)
     _write_env(env_dir / f'{pid}-migrate.env', mig_env)
     for w in p['workers']:
         if not w.get('id'): continue
