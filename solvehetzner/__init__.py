@@ -10,7 +10,7 @@ from . import cloud as _cloud, costs as _costs, dns as _dns, privacy as _privacy
 from .privacy import kanzlei_report
 from .storage import S3_ENDPOINTS, bucket_usage, verify_bucket_worm
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 _DEFAULT_API = None
 
