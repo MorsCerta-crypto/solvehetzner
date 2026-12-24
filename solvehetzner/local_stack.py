@@ -371,9 +371,10 @@ def main():
 if __name__ == '__main__': main()
 """
 
-_BOOTSTRAP_CORE_SCRIPT = r"""import asyncio, json, os
+_BOOTSTRAP_CORE_SCRIPT = r"""import asyncio, hashlib, json, os
 from datetime import timedelta
 from pathlib import Path
+from urllib.request import Request, urlopen
 from uuid import uuid4
 import yaml
 from ease_core.store import Store, utcnow
@@ -408,6 +409,42 @@ async def register_services(store, cfg, creds, registered):
             if pid == target_pid and tokens.get(extra_k):
                 await store.register_service(f'local-{extra_k}', pid, tokens[extra_k], cid, scopes)
 
+async def seed_billing_catalog(store, registered):
+    base = os.environ.get('EASE_PADDLE_API_BASE_URL', '').rstrip('/')
+    if not base: return
+    from ease_core.platform_billing import BillingStore
+    from ease_sdk.schemas import billing_configuration, pilot_configuration
+    bstore, prices = BillingStore(store), []
+    def _mk_price(key, spec, interval=None):
+        pid = 'pri_' + hashlib.sha256(key.encode()).hexdigest()[:24]
+        cycle = None if interval is None else dict(interval='month' if interval == 'monthly' else 'year', frequency=1)
+        trial = dict(interval='day', frequency=spec['trial_days']) if spec.get('trial_days') else None
+        p = dict(id=pid, status='active', unit_price=dict(amount=str(spec['amount_minor']), currency_code=spec['currency']),
+            billing_cycle=cycle, tax_mode=spec.get('tax_mode', 'external'), trial_period=trial,
+            unit_price_overrides=[], quantity=dict(minimum=1, maximum=1))
+        prices.append(p)
+        return p
+    for pid in sorted(registered):
+        if pid == 'core': continue
+        prod = await store.product(pid)
+        manifest = (prod or {}).get('manifest') or {}
+        cfg = billing_configuration(manifest)
+        if cfg:
+            for plan in manifest.get('plans') or []:
+                pl_id = plan['id']
+                if pl_id not in cfg['plans']: continue
+                for interval, spec in (plan.get('prices') or {}).items():
+                    await bstore.publish_offer(pid, pl_id, interval, _mk_price(f'{pid}:{pl_id}:{interval}', spec, interval))
+        pilot = pilot_configuration(manifest)
+        if pilot: await bstore.publish_offer(pid, 'pilot', 'once', _mk_price(f'{pid}:pilot:once', pilot['price']))
+    for pack_id, credits, amount_minor in (('local-pack-100', '100', 1000), ('local-pack-500', '500', 4500)):
+        spec = dict(amount_minor=amount_minor, currency='EUR', tax_mode='external')
+        await bstore.publish_pack(pack_id, credits, _mk_price(f'pack:{pack_id}', spec))
+    if prices:
+        req = Request(f'{base}/__control/prices', data=json.dumps(dict(prices=prices)).encode('utf-8'),
+            headers={'Content-Type': 'application/json'}, method='POST')
+        with urlopen(req, timeout=10) as r: r.read()
+
 async def seed_core(cfg, creds):
     issuer = cfg['auth_url']
     async with Store(os.environ['EASE_DATABASE_URL']) as store:
@@ -421,6 +458,7 @@ async def seed_core(cfg, creds):
             await store.set_ready(m.id, True)
             registered.add(m.id)
         await register_services(store, cfg, creds, registered)
+        await seed_billing_catalog(store, registered)
         for role, info in (cfg.get('roles') or {}).items():
             sub = info.get('user_id') or f'local-{role}'
             user = await store.identity(issuer, sub, info['email'])
@@ -495,6 +533,9 @@ def _load_or_create_creds(path:Path, products:list[dict])->dict:
     _ensure('ingest_secret', lambda: secrets.token_hex(24))
     _ensure('mailpit_password', lambda: secrets.token_hex(12))
     _ensure('greenmail_password', lambda: secrets.token_hex(12))
+    _ensure('paddle_api_key', lambda: f'pdl_sdbx_apikey_{secrets.token_hex(16)}')
+    _ensure('paddle_webhook_secret', lambda: f'pdl_ntfset_{secrets.token_hex(16)}')
+    _ensure('paddle_client_token', lambda: f'test_{secrets.token_hex(16)}')
     role_pws = creds.setdefault('role_passwords', {})
     for r in ('zitadel', 'ease_llm_relay', 'legal_graph', 'legal_graph_reader', 'legal_graph_importer'): role_pws.setdefault(r, secrets.token_hex(14))
     for p in products:
@@ -637,11 +678,18 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
         core_extra = dict(EASE_BASE_URL=core_url, EASE_DATABASE_URL=rt_url,
             EASE_ACCESS_SIGNING_KEY=creds['access_signing_key'], EASE_WRITER_PROBE_KEY=creds['writer_probe_key'],
             EASE_ZITADEL_BASE_URL=auth_url, EASE_OIDC_CLIENT_ID='pending-bootstrap', EASE_OIDC_CLIENT_SECRET='pending-bootstrap')
-        if is_local: core_extra.update(PYTHONPATH='/bootstrap', EASE_COMPLIANCE_CONFIG='local_compliance:CONFIG')
+        worker_extra = dict(EASE_DATABASE_URL=rt_url, EASE_ZITADEL_BASE_URL=auth_url,
+            EASE_EMAIL_INGRESS_SECRET=creds['mail_webhook_secret'], EASE_LLM_PRIORITY='batch')
+        if is_local:
+            paddle_js = f"https://{_env_host(f'paddle.{domain}', 'local')}/paddle/v2/paddle.js"
+            paddle_common = dict(EASE_PADDLE_ENVIRONMENT='sandbox', EASE_PADDLE_API_KEY=creds['paddle_api_key'],
+                EASE_PADDLE_WEBHOOK_SECRET=creds['paddle_webhook_secret'], EASE_PADDLE_API_BASE_URL='http://paddle-mock:8091')
+            core_extra.update(PYTHONPATH='/bootstrap', EASE_COMPLIANCE_CONFIG='local_compliance:CONFIG',
+                EASE_PADDLE_CLIENT_TOKEN=creds['paddle_client_token'], EASE_PADDLE_JS_URL=paddle_js, **paddle_common)
+            worker_extra.update(paddle_common)
         _write_env(env_dir / 'core.env', common | core_extra)
         _write_env(env_dir / 'core-migrate.env', dict(DATABASE_MIGRATION_URL=mig_url, EASE_DATABASE_URL=mig_url))
-        _write_env(env_dir / 'core-worker.env', common | dict(EASE_DATABASE_URL=rt_url, EASE_ZITADEL_BASE_URL=auth_url,
-            EASE_EMAIL_INGRESS_SECRET=creds['mail_webhook_secret'], EASE_LLM_PRIORITY='batch'))
+        _write_env(env_dir / 'core-worker.env', common | worker_extra)
         return
     web_env = common | dict(DATABASE_URL=rt_url, EASE_SERVICE_TOKEN=creds['service_tokens'][pid],
         OIDC_CLIENT_ID='pending-bootstrap', OIDC_CLIENT_SECRET='pending-bootstrap')
@@ -693,7 +741,7 @@ def prepare_local_stack(workspace:str|Path, *, state_dir:str|Path=None, product_
     creds = _load_or_create_creds(sdir / 'credentials.json', products)
     stack = render_stack(ws, env='local', domain=domain, product_ids=product_ids, include_stopped=True, wheelhouse_url=wheelhouse_url)
     hosts = [_env_host(p['hostname'], 'local') for p in products] + [
-        _env_host(f'{sub}.{domain}', 'local') for sub in ('auth', 'mail', 's3', 'sites')]
+        _env_host(f'{sub}.{domain}', 'local') for sub in ('auth', 'mail', 's3', 'paddle', 'sites')]
     certs = ensure_local_certs(sdir / 'certs', hosts, domain=domain)
     (sdir / 'compose.yaml').write_text(yaml.safe_dump(stack['compose'], sort_keys=False))
     (sdir / 'Caddyfile').write_text(stack['caddyfile'])
@@ -714,6 +762,9 @@ def prepare_local_stack(workspace:str|Path, *, state_dir:str|Path=None, product_
     _write_env(env_dir / 'bootstrap-zitadel.env', dict(ZITADEL_INTERNAL_URL='http://zitadel:8080',
         ZITADEL_EXTERNAL_HOST=auth_host, ZITADEL_PAT_FILE='/zitadel-init/admin.pat'))
     _write_env(env_dir / 'mailpit.env', _mailpit_env(creds))
+    _write_env(env_dir / 'paddle-mock.env', dict(PADDLE_MOCK_PORT='8091', PADDLE_MOCK_API_KEY=creds['paddle_api_key'],
+        PADDLE_MOCK_WEBHOOK_SECRET=creds['paddle_webhook_secret'], PADDLE_MOCK_WEBHOOK_URL='http://core:8000/webhooks/paddle',
+        PADDLE_MOCK_PUBLIC_URL=f"https://{_env_host(f'paddle.{domain}', 'local')}", PADDLE_MOCK_CORE_URL=core_url))
     gm_user, gm_pw = 'legal-replies', creds['greenmail_password']
     gm_opts = f'-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users={gm_user}:{gm_pw}@local.{domain} -Dgreenmail.tls.keystore.file=/home/greenmail/test.p12 -Dgreenmail.tls.keystore.password={_GREENMAIL_P12_PW.decode()}'
     _write_env(env_dir / 'greenmail.env', dict(GREENMAIL_OPTS=gm_opts))
@@ -734,6 +785,7 @@ def prepare_local_stack(workspace:str|Path, *, state_dir:str|Path=None, product_
 
     (bs_dir / 'init-db.sql').write_text(render_init_db_sql(products, creds))
     (bs_dir / 'llm_mock.py').write_text(_LLM_MOCK_SCRIPT)
+    (bs_dir / 'paddle_mock.py').write_text(Path(__file__).with_name('paddle_mock.py').read_text())
     (bs_dir / 'bootstrap_zitadel.py').write_text(_BOOTSTRAP_ZITADEL_SCRIPT)
     (bs_dir / 'bootstrap_core.py').write_text(_BOOTSTRAP_CORE_SCRIPT)
     (bs_dir / 'local_compliance.py').write_text(_LOCAL_COMPLIANCE_SCRIPT)
@@ -751,7 +803,7 @@ def prepare_local_stack(workspace:str|Path, *, state_dir:str|Path=None, product_
         if (prev_prods.get(p['id']) or {}).get('oidc_client_id'): entry['oidc_client_id'] = prev_prods[p['id']]['oidc_client_id']
         prods_cfg[p['id']] = entry
     live_cfg = dict(target='local', base_domain=f'local.{domain}', core_url=core_url, auth_url=f'https://{auth_host}',
-        mailpit_url='http://127.0.0.1:18025',
+        mailpit_url='http://127.0.0.1:18025', paddle_mock_url='http://127.0.0.1:18091',
         greenmail=dict(host='127.0.0.1', smtp_port=13025, imap_port=13993, user=gm_user, email=f'{gm_user}@local.{domain}', password=gm_pw, use_tls=True),
         s3_endpoint='http://127.0.0.1:18333',
         s3=dict(endpoint_url='http://127.0.0.1:18333', region='fsn1', access_key=creds['s3_access_key'],
@@ -821,6 +873,9 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
     if env == 'dev':
         ensure_local_certs(app_dir / 'certs', ['mailpit'], domain=domain)
         _write_env(env_dir / 'mailpit.env', _mailpit_env(creds))
+    _write_env(env_dir / 'paddle-mock.env', dict(PADDLE_MOCK_PORT='8091', PADDLE_MOCK_API_KEY=creds['paddle_api_key'],
+        PADDLE_MOCK_WEBHOOK_SECRET=creds['paddle_webhook_secret'], PADDLE_MOCK_WEBHOOK_URL='http://core:8000/webhooks/paddle',
+        PADDLE_MOCK_PUBLIC_URL=f"https://{_env_host(f'paddle.{domain}', 'local')}", PADDLE_MOCK_CORE_URL=core_url))
     _write_llm_relay_files(app_dir, env_dir, products, creds, env=env, db_host=db_host, llm_mode='live')
     if any(p.get('uses_legal_graph') for p in products):
         gak = graph_s3_access_key or os.environ.get('LEGAL_GRAPH_S3_ACCESS_KEY', '')
@@ -907,7 +962,7 @@ def up_local_stack(workspace:str|Path='.', *, state_dir:str|Path=None, product_i
             if srv:
                 srv.shutdown()
                 srv.server_close()
-    _run(base + ['up', '-d', '--wait', 'postgres', 's3', 'mailpit', 'greenmail', 'llm-mock', 'caddy', 'zitadel'])
+    _run(base + ['up', '-d', '--wait', 'postgres', 's3', 'mailpit', 'greenmail', 'llm-mock', 'paddle-mock', 'caddy', 'zitadel'])
     if runner is None or s3_client is not None:
         cfg = json.loads(Path(info['live_config_path']).read_text())
         s3_cfg = cfg['s3']

@@ -305,12 +305,18 @@ def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
     assert set(res['products']) == {'core', 'steuer'}
     comp = yaml.safe_load((sdir / 'compose.yaml').read_text())
     svcs = comp['services']
-    for name in ('postgres', 's3', 'mailpit', 'greenmail', 'zitadel', 'llm-mock', 'bootstrap-db', 'bootstrap-zitadel',
+    for name in ('postgres', 's3', 'mailpit', 'greenmail', 'zitadel', 'llm-mock', 'paddle-mock', 'bootstrap-db', 'bootstrap-zitadel',
         'bootstrap-core', 'core', 'core-migrate', 'core-monitor',
         'ease-llm-relay', 'llm-relay-migrate', 'caddy',
         'backup-runner', 'uptime-kuma', 'grafana', 'loki', 'steuer', 'steuer-migrate', 'steuer-encrypted-documents', 'clamav'):
         assert name in svcs
     core_env = dict(ln.split('=', 1) for ln in (sdir / 'env' / 'core.env').read_text().splitlines() if '=' in ln)
+    cw_env = dict(ln.split('=', 1) for ln in (sdir / 'env' / 'core-worker.env').read_text().splitlines() if '=' in ln)
+    assert core_env['EASE_PADDLE_ENVIRONMENT'] == 'sandbox' and core_env['EASE_PADDLE_API_BASE_URL'] == 'http://paddle-mock:8091'
+    assert core_env['EASE_PADDLE_JS_URL'] == 'https://paddle.local.ease-ai.de/paddle/v2/paddle.js'
+    assert cw_env['EASE_PADDLE_API_BASE_URL'] == 'http://paddle-mock:8091' and 'EASE_PADDLE_JS_URL' not in cw_env
+    assert 'paddle.local.ease-ai.de' in (sdir / 'Caddyfile').read_text() and (sdir / 'bootstrap' / 'paddle_mock.py').is_file()
+    assert json.loads((sdir / 'live-config.json').read_text())['paddle_mock_url'] == 'http://127.0.0.1:18091'
     assert core_env['S3_REGION'] == 'fsn1' and core_env['MISTRAL_BASE_URL'] == 'http://ease-llm-relay:8095/mistral/v1'
     assert core_env['VERTEX_AI_BASE_URL'] == 'http://ease-llm-relay:8095/vertex'
     assert 'MISTRAL_UPSTREAM_URL=http://llm-mock:8090/v1' in (sdir / 'env' / 'llm-relay.env').read_text()
@@ -506,3 +512,63 @@ def test_obs_stack_alloy_and_backup_heartbeat(tmp_path):
         bkp_fail = backup_worm('ease_core', 'ease-worm-nbg1', env='prod', key=key_b64, s3_client=s3,
             dump_fn=lambda _: b'PGDMP', heartbeat_url='https://kuma.local/api/push/fail')
         assert bkp_fail['heartbeat_ok'] is False and bkp_fail['key'] in s3.objs
+
+def test_paddle_mock_server():
+    import hashlib, hmac, re
+    from solvehetzner.paddle_mock import PaddleMockState, make_handler as make_paddle_handler
+    delivered = []
+    secret = 'pdl_ntfset_testsecret'
+    def _sender(url, raw, hdrs):
+        delivered.append((url, raw, hdrs))
+        return 200
+    state = PaddleMockState(webhook_url='http://core:8000/webhooks/paddle', webhook_secret=secret, webhook_sender=_sender)
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), make_paddle_handler(state))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f'http://127.0.0.1:{srv.server_address[1]}'
+        assert httpx.get(f'{base}/health').json() == {'status': 'ok'}
+        js = httpx.get(f'{base}/paddle/v2/paddle.js').text
+        assert 'window.Paddle' in js and 'Checkout' in js and '<style' not in js
+        p1 = dict(id='pri_01basicmonthly', status='active', unit_price=dict(amount='4900', currency_code='EUR'),
+            billing_cycle=dict(interval='month', frequency=1), tax_mode='external', trial_period=None,
+            unit_price_overrides=[], quantity=dict(minimum=1, maximum=1))
+        p2 = dict(id='pri_02promonthly', status='active', unit_price=dict(amount='9900', currency_code='EUR'),
+            billing_cycle=dict(interval='month', frequency=1), tax_mode='external', trial_period=None,
+            unit_price_overrides=[], quantity=dict(minimum=1, maximum=1))
+        assert httpx.post(f'{base}/__control/prices', json=dict(prices=[p1, p2])).status_code == 200
+        assert httpx.get(f'{base}/prices/{p1["id"]}').json()['data']['id'] == p1['id']
+        cust = httpx.post(f'{base}/customers', json=dict(email='billing@local.ease-ai.de', name='Org', custom_data=dict(organisation_id='org-1'))).json()['data']
+        assert re.fullmatch(r'ctm_[a-z0-9]{26}', cust['id'])
+        assert len(httpx.get(f'{base}/customers', params=dict(email='billing@local.ease-ai.de')).json()['data']) == 1
+        prev = httpx.post(f'{base}/transactions/preview', json=dict(currency_code='EUR', items=[dict(price_id=p1['id'], quantity=1)])).json()['data']
+        assert int(prev['details']['totals']['total']) == 4900 + (4900 * 19 // 100)
+        txn = httpx.post(f'{base}/transactions', json=dict(currency_code='EUR', customer_id=cust['id'],
+            items=[dict(price_id=p1['id'], quantity=1)], custom_data=dict(operation_id='op-1'))).json()['data']
+        assert re.fullmatch(r'txn_[a-z0-9]{26}', txn['id']) and txn['status'] == 'ready'
+        done = httpx.post(f'{base}/checkout/{txn["id"]}/complete', json={}).json()
+        sub_id = done['subscription_id']
+        assert done['ok'] and re.fullmatch(r'sub_[a-z0-9]{26}', sub_id) and len(delivered) == 1
+        url, raw, hdrs = delivered[-1]
+        assert url == 'http://core:8000/webhooks/paddle'
+        parts = dict(p.split('=', 1) for p in hdrs['Paddle-Signature'].split(';'))
+        expected = hmac.new(secret.encode(), parts['ts'].encode() + b':' + raw, hashlib.sha256).hexdigest()
+        assert hmac.compare_digest(expected, parts['h1']) and json.loads(raw)['event_type'] == 'transaction.completed'
+        up = httpx.patch(f'{base}/subscriptions/{sub_id}', json=dict(items=[dict(price_id=p2['id'], quantity=1)],
+            proration_billing_mode='prorated_immediately', custom_data=dict(operation_id='op-2'))).json()['data']
+        assert up['items'][0]['price_id'] == p2['id'] and len(delivered) == 2
+        ps = httpx.post(f'{base}/customers/{cust["id"]}/portal-sessions', json=dict(subscription_ids=[sub_id])).json()['data']
+        sid = ps['id']
+        assert f'/portal/{sid}' in ps['urls']['general']['overview']
+        assert cust['id'] in httpx.get(f'{base}/portal/{sid}').text
+        adj = httpx.post(f'{base}/__control/adjustments', json=dict(transaction_id=txn['id'], action='refund')).json()['data']
+        assert re.fullmatch(r'adj_[a-z0-9]{26}', adj['id']) and len(delivered) == 3
+        assert len(httpx.get(f'{base}/adjustments', params=dict(id=adj['id'])).json()['data']) == 1
+        httpx.post(f'{base}/__control/fault', json=dict(method='GET', path_prefix='/prices/', status=503, remaining=1))
+        assert httpx.get(f'{base}/prices/{p1["id"]}').status_code == 503
+        assert httpx.get(f'{base}/prices/{p1["id"]}').status_code == 200
+        assert httpx.post(f'{base}/__control/reset', json=dict(keep_prices=True)).status_code == 200
+        assert httpx.get(f'{base}/__control/state').json()['customers'] == []
+        assert len(httpx.get(f'{base}/__control/state').json()['prices']) == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
