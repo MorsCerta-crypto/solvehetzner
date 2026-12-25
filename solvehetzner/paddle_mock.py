@@ -177,7 +177,9 @@ class PaddleMockState:
         if self.webhook_sender is not None:
             status = int(self.webhook_sender(url, raw, {'Content-Type': 'application/json', 'Paddle-Signature': sig}))
         elif url:
-            req = Request(url, data=raw, headers={'Content-Type': 'application/json', 'Paddle-Signature': sig}, method='POST')
+            hdrs = {'Content-Type': 'application/json', 'Paddle-Signature': sig}
+            if host := urlsplit(self.core_url).netloc: hdrs['Host'] = host
+            req = Request(url, data=raw, headers=hdrs, method='POST')
             try:
                 with urlopen(req, timeout=10) as r: status = r.status
             except HTTPError as e: status, err = e.code, e.read().decode('utf-8', 'replace')

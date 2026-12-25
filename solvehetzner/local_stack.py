@@ -450,7 +450,12 @@ async def seed_core(cfg, creds):
     async with Store(os.environ['EASE_DATABASE_URL']) as store:
         registered = set()
         for mf in sorted(MANIFEST_DIR.glob('*.yaml')):
-            try: m = ProductManifest.load(mf)
+            try:
+                raw = yaml.safe_load(mf.read_text()) or {}
+                if raw.get('id') not in ('core', 'website'):
+                    raw.setdefault('lifecycle', {})['purchasable'] = True
+                    raw.pop('availability', None)
+                m = ProductManifest.from_dict(raw)
             except Exception as e:
                 print(f'Skipping incompatible manifest {mf.name}: {e}', flush=True)
                 continue
