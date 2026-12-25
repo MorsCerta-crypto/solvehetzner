@@ -314,6 +314,8 @@ def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
     core_env = dict(ln.split('=', 1) for ln in (sdir / 'env' / 'core.env').read_text().splitlines() if '=' in ln)
     cw_env = dict(ln.split('=', 1) for ln in (sdir / 'env' / 'core-worker.env').read_text().splitlines() if '=' in ln)
     assert core_env['EASE_PADDLE_ENVIRONMENT'] == 'sandbox' and core_env['EASE_PADDLE_API_BASE_URL'] == 'http://paddle-mock:8091'
+    assert core_env['EASE_EMAIL_REPLY_TO'] == 'mail@ease-ai.de' and cw_env['EASE_EMAIL_REPLY_TO'] == 'mail@ease-ai.de'
+    assert "'contact:submit'" in (sdir / 'bootstrap' / 'bootstrap_core.py').read_text()
     assert core_env['EASE_PADDLE_JS_URL'] == 'https://paddle.local.ease-ai.de/paddle/v2/paddle.js'
     assert cw_env['EASE_PADDLE_API_BASE_URL'] == 'http://paddle-mock:8091' and 'EASE_PADDLE_JS_URL' not in cw_env
     assert 'paddle.local.ease-ai.de' in (sdir / 'Caddyfile').read_text() and (sdir / 'bootstrap' / 'paddle_mock.py').is_file()
@@ -355,6 +357,51 @@ def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
     s_env2 = dict(ln.split('=', 1) for ln in (sdir / 'env' / 'steuer.env').read_text().splitlines() if '=' in ln)
     lcfg2 = json.loads((sdir / 'live-config.json').read_text())
     assert s_env2['OIDC_CLIENT_ID'] == 'real-oidc-val' and lcfg2['roles']['owner']['totp_secret'] == 'JBSWY3DPEHPK3PXP'
+
+def test_wheelhouse_local_first_and_upstream_proxy(tmp_path):
+    from solvehetzner.local_stack import _wheelhouse_handler
+    dists = tmp_path / 'dists'
+    dists.mkdir()
+    (dists / 'ease_sdk-4.9.0-py3-none-any.whl').write_bytes(b'PK-local-sdk')
+    build_wheelhouse_index(dists)
+
+    seen = []
+    upstream = {'/simple/fh-pyinstrument/': (b'<a href="fh_pyinstrument-0.0.3-py3-none-any.whl">fh</a>', 'text/html; charset=utf-8'),
+        '/simple/fh-pyinstrument/fh_pyinstrument-0.0.3-py3-none-any.whl': (b'PK-remote-pyi', 'application/octet-stream')}
+    class _Resp(io.BytesIO):
+        def __init__(self, data, ctype):
+            super().__init__(data)
+            self.status, self.headers = 200, {'Content-Type': ctype, 'Content-Length': str(len(data))}
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+    def _opener(req, timeout=30):
+        path = '/' + req.full_url.split('://', 1)[1].split('/', 1)[1]
+        seen.append((req.get_method(), path, req.get_header('Authorization')))
+        if path not in upstream: raise HTTPError(req.full_url, 404, 'Not Found', {}, None)
+        return _Resp(*upstream[path])
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), _wheelhouse_handler(dists,
+        upstream_url='https://pypi.ease-ai.de/simple/', auth_header='Basic dGVzdA==', opener=_opener))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f'http://127.0.0.1:{srv.server_address[1]}'
+        assert b'ease_sdk-4.9.0-py3-none-any.whl' in httpx.get(f'{base}/simple/ease-sdk/').content
+        assert httpx.get(f'{base}/ease_sdk-4.9.0-py3-none-any.whl').content == b'PK-local-sdk'
+        assert seen == []
+        redir = httpx.get(f'{base}/simple/FH_Pyinstrument', follow_redirects=False)
+        assert redir.status_code == 301 and redir.headers['location'] == '/simple/fh-pyinstrument/'
+        assert b'fh_pyinstrument-0.0.3' in httpx.get(f'{base}/simple/fh-pyinstrument/').content
+        head = httpx.head(f'{base}/simple/fh-pyinstrument/fh_pyinstrument-0.0.3-py3-none-any.whl')
+        assert head.status_code == 200 and head.headers['content-length'] == str(len(b'PK-remote-pyi'))
+        assert httpx.get(f'{base}/simple/fh-pyinstrument/fh_pyinstrument-0.0.3-py3-none-any.whl').content == b'PK-remote-pyi'
+        assert httpx.get(f'{base}/simple/missing-pkg/').status_code == 404
+        assert httpx.get(f'{base}/simple/%2e%2e/secret').status_code == 404
+        assert all(auth == 'Basic dGVzdA==' for _, _, auth in seen)
+        assert not any('secret' in path for _, path, _ in seen)
+        assert [p.name for p in dists.glob('*.whl')] == ['ease_sdk-4.9.0-py3-none-any.whl']
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert resolve_pypi_path('/simple') == ('/simple/', None)

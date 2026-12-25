@@ -8,12 +8,14 @@ __all__ = ['totp_code', 'ensure_local_certs', 'ensure_admin_mtls', 'build_wheelh
            'run_local_backup_drill', 'up_local_stack', 'main']
 
 # %% #7ddc5f44
-import base64, hashlib, hmac, html, ipaddress, json, os, re, secrets, shutil, struct, subprocess, threading, time
+import base64, hashlib, hmac, html, ipaddress, json, netrc, os, re, secrets, shutil, struct, subprocess, threading, time
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files as pkg_files
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import unquote, urlsplit
+from urllib.request import Request, urlopen
 import yaml
 from fastcore.script import call_parse
 from .ops import (_DEV_MAILPIT_CA_PATH, _env_host, _render_db_compose, backup_worm,
@@ -137,12 +139,73 @@ def build_wheelhouse_index(dist_dir:str|Path)->dict:
     (simple / 'index.html').write_text(f'<!doctype html><html><body>\n{root_links}\n</body></html>\n')
     return dict(dist_dir=str(root), simple_dir=str(simple), packages=sorted(pkgs))
 
+# %% #5e1c2b62
+_DEFAULT_EASE_PYPI_URL = 'https://pypi.ease-ai.de/simple/'
+_PROXY_REQ_HDRS = ('Accept', 'Range', 'If-None-Match', 'If-Modified-Since')
+_PROXY_RESP_HDRS = ('Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges', 'ETag', 'Last-Modified')
+
+def _wheelhouse_auth_header(upstream_url:str)->str:
+    user, pw = os.environ.get('UV_INDEX_EASE_USERNAME', ''), os.environ.get('UV_INDEX_EASE_PASSWORD', '')
+    if not (user and pw):
+        try:
+            if auth := netrc.netrc().authenticators(urlsplit(upstream_url).hostname or ''): user, _, pw = auth
+        except (FileNotFoundError, netrc.NetrcParseError, OSError): pass
+    return 'Basic ' + base64.b64encode(f'{user}:{pw}'.encode('utf-8')).decode('ascii') if (user and pw) else ''
+
+def _proxy_wheelhouse(handler, url:str, method:str, auth:str, opener):
+    hdrs = {k: v for k in _PROXY_REQ_HDRS if (v := handler.headers.get(k))}
+    if auth: hdrs['Authorization'] = auth
+    try:
+        with opener(Request(url, headers=hdrs, method=method), timeout=30) as resp:
+            handler.send_response(getattr(resp, 'status', 200))
+            for k in _PROXY_RESP_HDRS:
+                if v := resp.headers.get(k): handler.send_header(k, v)
+            handler.end_headers()
+            if method == 'GET': shutil.copyfileobj(resp, handler.wfile)
+    except HTTPError as exc: handler.send_error(exc.code)
+    except URLError: handler.send_error(502)
+
+
+# %% #65445c37
+def _wheelhouse_handler(dist_dir:str|Path, *, upstream_url:str=_DEFAULT_EASE_PYPI_URL, auth_header:str=None, opener=urlopen):
+    "Build an HTTP handler serving local <dist_dir> first and proxying missing /simple/ paths to upstream."
+    root, up_base = Path(dist_dir).resolve(), (upstream_url.rstrip('/') if upstream_url else '')
+    auth = _wheelhouse_auth_header(up_base) if (auth_header is None and up_base) else (auth_header or '')
+
+    class _Handler(SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs): super().__init__(*args, directory=str(root), **kwargs)
+
+        def _redirect(self, loc:str):
+            self.send_response(301)
+            self.send_header('Location', loc)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+        def _local_or_proxy(self, method:str):
+            raw = unquote(urlsplit(self.path).path)
+            parts = [p for p in raw.split('/') if p]
+            if any(p in ('.', '..') or '\\' in p for p in parts): return self.send_error(404)
+            slash = '/' if raw.endswith('/') else ''
+            if raw == '/simple': return self._redirect('/simple/')
+            if len(parts) == 2 and parts[0] == 'simple' and not slash: return self._redirect(f'/simple/{normalize_pkg(parts[1])}/')
+            if len(parts) >= 2 and parts[0] == 'simple': self.path = '/simple/' + '/'.join([normalize_pkg(parts[1]), *parts[2:]]) + slash
+            local = Path(self.translate_path(self.path))
+            if local.is_file() or (local.is_dir() and (local / 'index.html').is_file()):
+                return SimpleHTTPRequestHandler.do_HEAD(self) if method == 'HEAD' else SimpleHTTPRequestHandler.do_GET(self)
+            if not up_base or not parts or parts[0] != 'simple' or len(parts) > 3: return self.send_error(404)
+            rel = '/'.join([normalize_pkg(parts[1]), *parts[2:]]) + slash if len(parts) >= 2 else ''
+            _proxy_wheelhouse(self, f'{up_base}/{rel}', method, auth, opener)
+
+        def do_GET(self): self._local_or_proxy('GET')
+        def do_HEAD(self): self._local_or_proxy('HEAD')
+
+    return _Handler
+
 # %% #592e1d6d
-def serve_wheelhouse(dist_dir:str|Path, host:str='127.0.0.1', port:int=18088):
-    "Build PEP-503 index and serve <dist_dir> over HTTP for local Docker builds."
+def serve_wheelhouse(dist_dir:str|Path, host:str='127.0.0.1', port:int=18088, *, upstream_url:str=_DEFAULT_EASE_PYPI_URL):
+    "Build PEP-503 index and serve <dist_dir> over HTTP for local Docker builds, proxying misses to upstream."
     info = build_wheelhouse_index(dist_dir)
-    handler = partial(SimpleHTTPRequestHandler, directory=str(Path(dist_dir).resolve()))
-    srv = ThreadingHTTPServer((host, port), handler)
+    srv = ThreadingHTTPServer((host, port), _wheelhouse_handler(dist_dir, upstream_url=upstream_url))
     print(f"Serving {len(info['packages'])} local wheel packages at http://{host}:{port}/simple/", flush=True)
     try: srv.serve_forever()
     finally: srv.server_close()
@@ -436,7 +499,8 @@ async def register_services(store, cfg, creds, registered):
         if not pid or pid == 'core' or pid not in registered or pid not in (cfg.get('products') or {}): continue
         cid = ((cfg.get('products') or {}).get(pid) or {}).get('oidc_client_id', '')
         if tokens.get(pid):
-            await store.register_service(f'local-{pid}-web', pid, tokens[pid], cid, ['identity', 'access', 'usage', 'email'])
+            web_scopes = ['identity', 'access', 'usage', 'email'] + (['contact:submit'] if pid == 'website' else [])
+            await store.register_service(f'local-{pid}-web', pid, tokens[pid], cid, web_scopes)
         for w in raw.get('workers') or []:
             wid = w.get('id')
             tok = tokens.get(f'{pid}-{wid}')
@@ -740,7 +804,7 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
         EASE_ACCOUNT_URL=f'{core_url}/account', OIDC_ISSUER=auth_url, EASE_OIDC_ISSUER=auth_url, EASE_ACCESS_PUBLIC_KEYS=pub_keys,
         S3_ENDPOINT_URL=ep, EASE_S3_ENDPOINT=ep, S3_BUCKET=bucket, EASE_S3_BUCKET=bucket, EASE_STORAGE_BUCKET=bucket, S3_REGION='fsn1',
         AWS_DEFAULT_REGION='fsn1', AWS_ACCESS_KEY_ID=ak, AWS_SECRET_ACCESS_KEY=sk, EASE_CLAMAV_URL='tcp://clamav:3310', CLAMAV_HOST='clamav',
-        CLAMAV_PORT='3310', EASE_SESSION_ENCRYPTION_KEY=creds['session_key'], PORT=str(p['port']))
+        CLAMAV_PORT='3310', EASE_SESSION_ENCRYPTION_KEY=creds['session_key'], EASE_EMAIL_REPLY_TO=f'mail@{domain}', PORT=str(p['port']))
     if env in ('local', 'dev'):
         mail_dom = f'local.{domain}' if is_local else f'dev.{domain}'
         common.update(EASE_SMTP_HOST='mailpit', EASE_SMTP_PORT='1025', EASE_SMTP_SECURITY='starttls', EASE_SMTP_USERNAME='ease',
@@ -1035,7 +1099,7 @@ def up_local_stack(workspace:str|Path='.', *, state_dir:str|Path=None, product_i
         srv = None
         if dpath.is_dir() and (any(dpath.glob('*.whl')) or any(dpath.glob('*.tar.gz'))):
             build_wheelhouse_index(dpath)
-            srv = ThreadingHTTPServer(('127.0.0.1', wheelhouse_port), partial(SimpleHTTPRequestHandler, directory=str(dpath.resolve())))
+            srv = ThreadingHTTPServer(('127.0.0.1', wheelhouse_port), _wheelhouse_handler(dpath))
             threading.Thread(target=srv.serve_forever, daemon=True).start()
         try: _run(base + prof_args + ['build'])
         finally:
