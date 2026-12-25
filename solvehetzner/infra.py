@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 from .models import ResultList
 from .ops import _env_host, discover_products, restore_drill
-from .remote import normalize_env, ssh_run
+from .remote import REMOTE_APP_DIR, normalize_env, ssh_run
 
 # %% #426ea211
 def _default_domains(env:str, workspace:str|Path='.', domain:str='ease-ai.de')->list[str]:
@@ -74,7 +74,7 @@ def tls_check(
 # %% #da587f50
 def caddy_reload(
     env:str='dev', # Target environment (`dev` or `prod`)
-    *, stack_dir:str='/srv/ease', # Remote Compose directory on app node
+    *, stack_dir:str=REMOTE_APP_DIR, # Remote Compose directory on app node
     node:str='app-1', # Target app node running Caddy
     validate_only:bool=False, # Validate Caddyfile without reloading
     open_ssh:bool=False, # Temporarily open `/32` SSH rule via `ephemeral_ssh_access`
@@ -167,7 +167,7 @@ def _parse_key_flags(text:str)->dict[str, bool]:
 def _local_secret_flags(stack_dir:str, pid:str)->dict[str, bool]:
     flags, vals = {}, {}
     sec_dir = Path(stack_dir) / 'secrets'
-    if not sec_dir.is_dir() and stack_dir == '/srv/ease' and Path('.local-stack/env').is_dir(): sec_dir = Path('.local-stack/env')
+    if not sec_dir.is_dir() and stack_dir == REMOTE_APP_DIR and Path('.local-stack/env').is_dir(): sec_dir = Path('.local-stack/env')
     for fp in sorted(sec_dir.glob(f'{pid}*.env')):
         for ln in fp.read_text(encoding='utf-8').splitlines():
             ln = ln.strip()
@@ -202,7 +202,7 @@ def secrets_check(
     env:str='prod', # Target environment (`prod`, `dev`, `local`)
     *, product:str=None, # Optional single product id (checks all workspace products if omitted)
     workspace:str|Path='.', # Workspace root containing `*/ease/product.yaml`
-    stack_dir:str='/srv/ease', # Base directory containing `secrets/<env>/` (or local secrets dir)
+    stack_dir:str=REMOTE_APP_DIR, # Base directory containing `secrets/<env>/` (or local secrets dir)
     node:str='app-1', # App node hosting decrypted SOPS env files
     open_ssh:bool=False, # Temporarily open `/32` SSH rule via `ephemeral_ssh_access`
     ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN` when `open_ssh=True`
@@ -316,7 +316,7 @@ def _protected_digests_from_history(text:str, keep_last:int=3)->set[str]:
 def docker_prune(
     env:str='dev', # Target environment (`dev` or `prod`)
     *, keep_last:int=3, # Keep at least the last N deployed digests per product from deploy history
-    history_path:str='/srv/ease/deploy-history.jsonl', # Path to deploy history JSONL on the app node
+    history_path:str=f'{REMOTE_APP_DIR}/deploy-history.jsonl', # Path to deploy history JSONL on the app node
     node:str='app-1', # Target app node
     open_ssh:bool=False, # Temporarily open `/32` SSH rule via `ephemeral_ssh_access`
     ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN` when `open_ssh=True`

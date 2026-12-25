@@ -17,6 +17,7 @@ from pathlib import Path
 import yaml
 from fastcore.script import call_parse
 from .ops import (_DEV_MAILPIT_CA_PATH, _env_host, backup_worm, discover_products, normalize_pkg, render_stack, restore_drill_local)
+from .remote import COMPOSE_FILE
 
 # %% #477d11a4
 _GREENMAIL_P12_PW = b'local-greenmail-keystore'
@@ -839,7 +840,7 @@ def prepare_local_stack(workspace:str|Path, *, state_dir:str|Path=None, product_
     hosts = [_env_host(p['hostname'], 'local') for p in products] + [
         _env_host(f'{sub}.{domain}', 'local') for sub in ('auth', 'mail', 's3', 'paddle', 'sites')]
     certs = ensure_local_certs(sdir / 'certs', hosts, domain=domain)
-    (sdir / 'compose.yaml').write_text(yaml.safe_dump(stack['compose'], sort_keys=False))
+    (sdir / COMPOSE_FILE).write_text(yaml.safe_dump(stack['compose'], sort_keys=False))
     (sdir / 'Caddyfile').write_text(stack['caddyfile'])
     (sdir / 'config.alloy').write_text(stack['alloy'])
     (sdir / 's3.json').write_text(json.dumps(dict(identities=[dict(name='ease-local',
@@ -887,7 +888,7 @@ def prepare_local_stack(workspace:str|Path, *, state_dir:str|Path=None, product_
     (bs_dir / 'local_compliance.py').write_text(_LOCAL_COMPLIANCE_SCRIPT)
 
     _write_live_config(sdir, products, creds, certs, domain, auth_host, core_url, gm_user, gm_pw, llm_mode)
-    return dict(state_dir=str(sdir), compose_path=str(sdir / 'compose.yaml'), live_config_path=str(sdir / 'live-config.json'),
+    return dict(state_dir=str(sdir), compose_path=str(sdir / COMPOSE_FILE), live_config_path=str(sdir / 'live-config.json'),
         products=[p['id'] for p in products])
 
 # %% #6c86ebcc
@@ -935,7 +936,7 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
     products = discover_products(ws, product_ids=product_ids, include_stopped=include_stopped, always_include_core=True)
     creds = _load_or_create_creds(root / 'credentials.json', products)
     stack = render_stack(ws, env=env, domain=domain, pypi_host=pypi_host, product_ids=product_ids, include_stopped=include_stopped, admin_mtls=admin_mtls)
-    (app_dir / 'compose.yaml').write_text(yaml.safe_dump(stack['compose'], sort_keys=False))
+    (app_dir / COMPOSE_FILE).write_text(yaml.safe_dump(stack['compose'], sort_keys=False))
     (app_dir / 'Caddyfile').write_text(stack['caddyfile'])
     (app_dir / 'config.alloy').write_text(stack['alloy'])
     (app_dir / 'pypi_proxy.py').write_text(stack['pypi_proxy'])
@@ -952,9 +953,6 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
     if env == 'dev':
         ensure_local_certs(app_dir / 'certs', ['mailpit'], domain=domain)
         _write_env(env_dir / 'mailpit.env', _mailpit_env(creds))
-    _write_env(env_dir / 'paddle-mock.env', dict(PADDLE_MOCK_PORT='8091', PADDLE_MOCK_API_KEY=creds['paddle_api_key'],
-        PADDLE_MOCK_WEBHOOK_SECRET=creds['paddle_webhook_secret'], PADDLE_MOCK_WEBHOOK_URL='http://core:8000/webhooks/paddle',
-        PADDLE_MOCK_PUBLIC_URL=f"https://{_env_host(f'paddle.{domain}', 'local')}", PADDLE_MOCK_CORE_URL=core_url))
     _write_llm_relay_files(app_dir, env_dir, products, creds, env=env, db_host=db_host, llm_mode='live')
     if any(p.get('uses_legal_graph') for p in products):
         gak = graph_s3_access_key or os.environ.get('LEGAL_GRAPH_S3_ACCESS_KEY', '')
@@ -972,7 +970,7 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
     pg_hc = dict(test=['CMD-SHELL', 'pg_isready -U postgres'], interval='3s', timeout='3s', retries=40)
     db_compose = dict(services=dict(postgres=dict(image='postgres:17', restart='unless-stopped', env_file=['./postgres.env'],
         ports=[f'{db_host}:5432:5432'], volumes=['${PG_DATA_DIR:-/var/lib/postgresql/pgdata}:/var/lib/postgresql/data'], healthcheck=pg_hc)))
-    (db_dir / 'compose.yaml').write_text(yaml.safe_dump(db_compose, sort_keys=False))
+    (db_dir / COMPOSE_FILE).write_text(yaml.safe_dump(db_compose, sort_keys=False))
     _write_env(db_dir / 'postgres.env', dict(POSTGRES_USER='postgres', POSTGRES_PASSWORD=creds['postgres_password']))
     _write_env(db_dir / 'backup.env', dict(DATABASE_URL=_pg_url('postgres', creds['postgres_password'], 'ease_core', host=db_host),
         HETZNER_WORM_S3_ENDPOINT='https://nbg1.your-objectstorage.com', HETZNER_S3_ACCESS_KEY=ak, HETZNER_S3_SECRET_KEY=sk,
@@ -1010,7 +1008,7 @@ def run_local_backup_drill(state_dir:str|Path='.local-stack', *, db_name:str='ea
     db_url = _pg_url('postgres', creds['postgres_password'], db_name, host='127.0.0.1', port=55432)
     admin_url = _pg_url('postgres', creds['postgres_password'], 'postgres', host='127.0.0.1', port=55432)
     if dump_fn is None and restore_fn is None and shutil.which('pg_dump') is None:
-        dump_fn, restore_fn, drop_fn = _docker_pg_helpers(sdir / 'compose.yaml', creds['postgres_password'])
+        dump_fn, restore_fn, drop_fn = _docker_pg_helpers(sdir / COMPOSE_FILE, creds['postgres_password'])
     bkp = backup_worm(db_name, bucket, db_url=db_url, env='local', key=creds['backup_key'], retention_days=1,
         endpoint_url=ep, region='nbg1', s3_client=s3, dump_fn=dump_fn)
     drill = restore_drill_local(db_name, bucket, admin_db_url=admin_url, key=creds['backup_key'], endpoint_url=ep,

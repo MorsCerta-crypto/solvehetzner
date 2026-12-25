@@ -143,7 +143,7 @@ def _run_gated_op(op:str, **kw)->str|None:
         from solvehetzner.cloud import create_snapshot
         if not kw.get('server_id'): raise ValueError(f'{op} requires --server-id')
         desc = kw.get('description') or f'solvehetzner-{env or "prod"}'
-        return _format(create_snapshot(kw['server_id'], description=desc, dry_run=dry_run), as_json=True)
+        return _format(create_snapshot(kw['server_id'], description=desc, allow_unbacked_volumes=bool(kw.get('allow_unbacked_volumes')), dry_run=dry_run), as_json=True)
     if op == 'render-stack':
         from solvehetzner.ops import render_stack
         res = render_stack(kw.get('workspace') or '.', env=env or 'dev')
@@ -281,6 +281,7 @@ def main(
     hard:bool=False, # Hard power-reset (`infra server-reboot`)
     resize_fs:bool=False, # Run online `resize2fs` after volume resize
     validate_only:bool=False, # Validate Caddyfile without reloading
+    allow_unbacked_volumes:bool=False, # Allow root-disk snapshot on servers with attached volumes (`create-snapshot`)
     confirm:bool=False, # Explicit confirmation for destructive DB/restore/repair ops
     dry_run:bool=False, # Dry-run mutating ops without executing changes
 ):
