@@ -217,7 +217,7 @@ def discover_products(workspace:str|Path, *, product_ids:set[str]=None, include_
         items.append(dict(id=pid, name=data.get('name', pid), kind=data.get('kind', 'product'), repo_dir=repo_dir, manifest_path=mf,
             dockerfile=_find_dockerfile(repo_dir), hostname=data.get('hostname', f'{pid}.ease-ai.de'), port=int(web.get('port', 8080)),
             health_path=web.get('health_path', '/health/ready'), web=web, workers=list(data.get('workers') or []), database=db,
-            storage=data.get('storage') or {}, uses_clamav=_uses_clamav(data), uses_legal_graph=_uses_legal_graph(data),
+            storage=data.get('storage') or {}, uses_clamav=_uses_clamav(data), uses_legal_graph=_uses_legal_graph(data), custom_domains=bool(data.get('custom_domains')),
             stopped=data.get('lifecycle', {}).get('runtime') == 'stopped', raw=data))
     return items
 
@@ -313,11 +313,11 @@ def _local_backing_services(ws:Path, env_dir:str, wh_url:str, auth_host:str, cor
 # %% #46267201
 _ADMIN_CA_CADDY_PATH = '/etc/caddy/admin-ca.pem'
 
-def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list, has_kanzlei:bool, domain:str, admin_mtls:bool=False)->str:
+def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list, has_custom_domains:bool, domain:str, admin_mtls:bool=False)->str:
     is_local = env == 'local'
     tls_line = '  tls /certs/leaf.pem /certs/leaf.key\n' if is_local else ''
     blocks = []
-    if has_kanzlei and not is_local: blocks.append('{\n  on_demand_tls {\n    ask http://kanzlei:8000/internal/caddy/allow\n  }\n}')
+    if has_custom_domains and not is_local: blocks.append('{\n  on_demand_tls {\n    ask http://core:8000/internal/caddy/allow\n  }\n}')
     blocks.append(f'{auth_host} {{\n{tls_line}  handle /favicon.ico {{\n    respond 204\n  }}\n  handle /ui/v2/login* {{\n    reverse_proxy zitadel-login:3000\n  }}\n  handle {{\n    reverse_proxy h2c://zitadel:8080\n  }}\n}}')
     if is_local:
         blocks.append(f'{_env_host(f"mail.{domain}", env)} {{\n{tls_line}  reverse_proxy mailpit:8025\n}}')
@@ -331,9 +331,10 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
             gate = '  @admin_unauth {\n    path /admin /admin/*\n    not expression `{tls_client_subject} != null && {tls_client_subject} != ""`\n  }\n  respond @admin_unauth 404\n'
             blocks.append(f'{host} {{\n{mtls_tls}{gate}  reverse_proxy {pid}:{port}\n}}')
         else: blocks.append(f'{host} {{\n{tls_line}  reverse_proxy {pid}:{port}\n}}')
-    if has_kanzlei:
-        if is_local: blocks.append(f'{_env_host(f"sites.{domain}", env)} {{\n{tls_line}  reverse_proxy kanzlei:8000\n}}')
-        else: blocks.append('https:// {\n  tls {\n    on_demand\n  }\n  reverse_proxy kanzlei:8000\n}')
+    if has_custom_domains:
+        route = '  forward_auth http://core:8000 {\n    uri /internal/caddy/route\n    header_up Host core:8000\n    copy_headers X-Ease-Upstream\n  }\n  reverse_proxy {http.request.header.X-Ease-Upstream} {\n    header_up -X-Ease-Upstream\n  }'
+        if is_local: blocks.append(f'{_env_host(f"sites.{domain}", env)} {{\n{tls_line}{route}\n}}')
+        else: blocks.append(f'https:// {{\n  tls {{\n    on_demand\n  }}\n{route}\n}}')
     return '\n\n'.join(blocks) + '\n'
 
 # %% #18a23e23
@@ -525,7 +526,7 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
     auth_host = _env_host(f'auth.{domain}', env)
     products = discover_products(ws, product_ids=product_ids, include_stopped=include_stopped, always_include_core=is_local)
     rendered = [p['id'] for p in products]
-    has_core, has_kanzlei = 'core' in rendered, 'kanzlei' in rendered
+    has_core, has_custom_domains = 'core' in rendered, any(p.get('custom_domains') for p in products)
     use_mtls = has_core and ((env != 'local') if admin_mtls is None else admin_mtls)
     lg_prods = [p for p in products if p['uses_legal_graph']]
     lg_pids = [p['id'] for p in lg_prods] if _find_dockerfile(ws / 'legal-graph') is not None else []
@@ -540,8 +541,8 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
         services.update(psvcs)
         routes.append(route)
         if is_local: caddy_aliases.append(route[0])
-    if is_local and has_kanzlei: caddy_aliases.append(_env_host(f'sites.{domain}', env))
-    caddyfile = _render_caddyfile(env, auth_host, pypi_host, routes, has_kanzlei, domain, admin_mtls=use_mtls)
+    if is_local and has_custom_domains: caddy_aliases.append(_env_host(f'sites.{domain}', env))
+    caddyfile = _render_caddyfile(env, auth_host, pypi_host, routes, has_custom_domains, domain, admin_mtls=use_mtls)
     compose = dict(services=services, networks={'ease-internal': dict(driver='bridge')}, volumes=volumes)
     schedules = {'legal-graph-batch': _render_legal_graph_schedule(all(p['stopped'] for p in lg_prods))} if has_lg else {}
     return dict(env=env, products=rendered, compose=compose, caddyfile=caddyfile, alloy=render_alloy_config(),

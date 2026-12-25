@@ -673,7 +673,7 @@ def _load_or_create_creds(path:Path, products:list[dict])->dict:
 # %% #1f56e27b
 _PRESERVE_ENV_KEYS = frozenset({'OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'EASE_OIDC_CLIENT_ID',
     'EASE_OIDC_CLIENT_SECRET', 'WEBSITE_OIDC_CLIENT_ID', 'WEBSITE_OIDC_CLIENT_SECRET', 'EASE_ZITADEL_MANAGEMENT_TOKEN',
-    'EASE_OWNER_ISSUER', 'EASE_OWNER_SUBJECT', 'EASE_SURFACE'})
+    'EASE_OWNER_ISSUER', 'EASE_OWNER_SUBJECT', 'EASE_SURFACE', 'EASE_SITES_IP'})
 
 # %% #ffd18370
 def _read_env(path:Path)->dict:
@@ -714,7 +714,6 @@ def _product_extra_env(pid:str, creds:dict, role_pws:dict, *, db_host:str='postg
         'plan3d': dict(NBAGENT_SANDBOX_BACKEND='safepyrun', EASE_LOCAL_SANDBOX_MODE='local') if is_local else {},
         'zuschlag': dict(SESSION_SECRET=creds['app_session_secret'], START_ACTION_TOKEN_SECRET=creds['start_action_token_secret']),
         'steuer': dict(STEUER_MASTER_KEY=creds['steuer_master_key']),
-        'kanzlei': dict(KANZLEI_SITES_IP='127.0.0.1') if is_local else {},
         'docs': dict(SECRET_KEY=creds['app_session_secret'], EASE_EMAIL_WEBHOOK_SECRET=creds['mail_webhook_secret']),
         'webagent': dict(WEBSITE_AGENT_APP_SECRET=creds['app_session_secret'],
             WEBSITE_AGENT_WIDGET_ENCRYPTION_KEY=creds['widget_encryption_key'], EASE_RECONCILE_SERVICE_TOKEN=toks['webagent-reconcile']),
@@ -770,7 +769,8 @@ def _write_llm_relay_files(app_dir:Path, env_dir:Path, products:list[dict], cred
 
 # %% #38f0a71c
 def _write_core_env_files(env_dir:Path, common:dict, creds:dict, domain:str, is_local:bool,
-    auth_url:str, core_url:str, rt_url:str, mig_url:str, *, owner_issuer:str='', owner_subject:str='', surface:str=''):
+    auth_url:str, core_url:str, rt_url:str, mig_url:str, *, owner_issuer:str='', owner_subject:str='', surface:str='',
+    sites_ip:str='', sites_cname:str=''):
     core_extra = dict(EASE_BASE_URL=core_url, EASE_DATABASE_URL=rt_url,
         EASE_ACCESS_SIGNING_KEY=creds['access_signing_key'], EASE_WRITER_PROBE_KEY=creds['writer_probe_key'],
         EASE_ZITADEL_BASE_URL=auth_url, EASE_OIDC_CLIENT_ID='pending-bootstrap', EASE_OIDC_CLIENT_SECRET='pending-bootstrap')
@@ -786,13 +786,16 @@ def _write_core_env_files(env_dir:Path, common:dict, creds:dict, domain:str, is_
     if owner_subject: core_extra.update(EASE_OWNER_ISSUER=owner_issuer or auth_url, EASE_OWNER_SUBJECT=owner_subject)
     elif owner_issuer: core_extra['EASE_OWNER_ISSUER'] = owner_issuer
     if surface: core_extra['EASE_SURFACE'] = surface
+    if sites_cname: core_extra['EASE_SITES_CNAME'] = sites_cname
+    if sites_ip: core_extra['EASE_SITES_IP'] = sites_ip
     _write_env(env_dir / 'core.env', common | core_extra)
     _write_env(env_dir / 'core-migrate.env', dict(DATABASE_MIGRATION_URL=mig_url, EASE_DATABASE_URL=mig_url))
     _write_env(env_dir / 'core-worker.env', common | worker_extra)
 
 # %% #52c2ace9
 def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:str, *, env:str='local',
-    db_host:str='postgres', s3_ep:str=None, s3_access_key:str=None, s3_secret_key:str=None, owner_issuer:str='', owner_subject:str='', surface:str=''):
+    db_host:str='postgres', s3_ep:str=None, s3_access_key:str=None, s3_secret_key:str=None, owner_issuer:str='', owner_subject:str='', surface:str='',
+    sites_ip:str='', sites_cname:str=''):
     pid, roles, role_pws, is_local = p['id'], _product_roles(p), creds['role_passwords'], env == 'local'
     db_name = _product_db_name(pid)
     auth_url, core_url = f"https://{_env_host(f'auth.{domain}', env)}", f"https://{_env_host(f'core.{domain}', env)}"
@@ -824,7 +827,8 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
     rt_url = _pg_url(roles['runtime_role'], role_pws[roles['runtime_role']], db_name, host=db_host)
     mig_url = _pg_url(roles['migration_role'], role_pws[roles['migration_role']], db_name, host=db_host)
     if pid == 'core': return _write_core_env_files(env_dir, common, creds, domain, is_local, auth_url, core_url, rt_url, mig_url,
-        owner_issuer=owner_issuer, owner_subject=owner_subject, surface=surface)
+        owner_issuer=owner_issuer, owner_subject=owner_subject, surface=surface,
+        sites_ip=sites_ip or ('127.0.0.1' if is_local else ''), sites_cname=sites_cname or _env_host(f'sites.{domain}', env))
     web_env = common | dict(DATABASE_URL=rt_url, EASE_SERVICE_TOKEN=creds['service_tokens'][pid],
         OIDC_CLIENT_ID='pending-bootstrap', OIDC_CLIENT_SECRET='pending-bootstrap')
     if pid == 'website':
@@ -992,7 +996,8 @@ if [ "${2:-}" = "--with-zitadel" ]; then docker compose up -d --wait zitadel zit
 def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='dev', domain:str='ease-ai.de',
     pypi_host:str='pypi.ease-ai.de', db_host:str='10.24.0.200', pypi_user:str='ease', pypi_hash:str='',
     s3_access_key:str='', s3_secret_key:str='', graph_s3_access_key:str='', graph_s3_secret_key:str='',
-    product_ids:set[str]=None, include_stopped:bool=True, owner_issuer:str='', owner_subject:str='', surface:str='', admin_mtls:bool=None)->dict:
+    product_ids:set[str]=None, include_stopped:bool=True, owner_issuer:str='', owner_subject:str='', surface:str='', admin_mtls:bool=None,
+    sites_ip:str='', sites_cname:str='')->dict:
     "Materialize an idempotent Hetzner app-1 + db-1 bootstrap bundle reusing render_stack, render_init_db_sql, and env builders."
     if env not in ('dev', 'prod'): raise ValueError(f'env must be dev or prod, got {env!r}')
     ws, root = Path(workspace).resolve(), Path(out_dir).resolve()
@@ -1030,8 +1035,8 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
         sdir.mkdir(exist_ok=True)
         (sdir / f'{name}.service').write_text(sched['service'])
         (sdir / f'{name}.timer').write_text(sched['timer'])
-    for p in products: _product_env_files(env_dir, p, creds, domain, 'live', env=env, db_host=db_host,
-        s3_access_key=ak, s3_secret_key=sk, owner_issuer=owner_issuer, owner_subject=owner_subject, surface=surface)
+    for p in products: _product_env_files(env_dir, p, creds, domain, 'live', env=env, db_host=db_host, s3_access_key=ak,
+        s3_secret_key=sk, owner_issuer=owner_issuer, owner_subject=owner_subject, surface=surface, sites_ip=sites_ip, sites_cname=sites_cname)
     db_compose = _render_db_compose(db_host)
     (db_dir / COMPOSE_FILE).write_text(yaml.safe_dump(db_compose, sort_keys=False))
     _write_env(db_dir / 'postgres.env', dict(POSTGRES_USER='postgres', POSTGRES_PASSWORD=creds['postgres_password']))

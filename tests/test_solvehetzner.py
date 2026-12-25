@@ -209,9 +209,18 @@ def test_ops_render_stack_deploy_and_worm_restore(tmp_path):
     assert 'mailpit' not in prod_svcs and 'SSL_CERT_FILE' not in (prod_svcs['zitadel'].get('environment') or {})
 
     (ws / 'kanzlei-website' / 'ease').mkdir(parents=True)
-    (ws / 'kanzlei-website' / 'ease' / 'product.yaml').write_text('id: kanzlei\nhostname: kanzlei.ease-ai.de\nweb:\n  port: 8000\n')
+    (ws / 'kanzlei-website' / 'ease' / 'product.yaml').write_text('id: kanzlei\nhostname: kanzlei.ease-ai.de\ncustom_domains:\n  mode: public_website\nweb:\n  port: 8000\n')
     stack_k = render_stack(ws, env='dev')
-    assert 'on_demand_tls' in stack_k['caddyfile']
+    assert 'ask http://core:8000/internal/caddy/allow' in stack_k['caddyfile']
+    assert 'forward_auth http://core:8000' in stack_k['caddyfile'] and 'uri /internal/caddy/route' in stack_k['caddyfile']
+    assert 'header_up Host core:8000' in stack_k['caddyfile'] and 'copy_headers X-Ease-Upstream' in stack_k['caddyfile']
+    assert 'reverse_proxy {http.request.header.X-Ease-Upstream}' in stack_k['caddyfile'] and 'header_up -X-Ease-Upstream' in stack_k['caddyfile']
+    stack_k_loc = render_stack(ws, env='local')
+    assert 'sites.local.ease-ai.de' in stack_k_loc['caddyfile'] and 'forward_auth http://core:8000' in stack_k_loc['caddyfile']
+    ws_p = tmp_path / 'ws-portal'
+    (ws_p / 'steuerberater-platform' / 'ease').mkdir(parents=True)
+    (ws_p / 'steuerberater-platform' / 'ease' / 'product.yaml').write_text('id: steuer\nhostname: steuer.ease-ai.de\ncustom_domains:\n  mode: client_portal\nweb:\n  port: 8000\n')
+    assert 'ask http://core:8000/internal/caddy/allow' in render_stack(ws_p, env='dev')['caddyfile']
 
     prev = 'ghcr.io/morscerta-crypto/legal@sha256:' + '0' * 64
     digest = 'ghcr.io/morscerta-crypto/legal@sha256:' + 'a' * 64
@@ -448,14 +457,16 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     (ws / 'steuerberater-platform' / 'ease').mkdir(parents=True)
     (ws / 'steuerberater-platform' / 'ease' / 'product.yaml').write_text(_STEUER_YAML)
     out = prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk',
-        owner_subject='test-owner-subject', surface='core')
+        owner_subject='test-owner-subject', surface='core', sites_ip='2.31.213.161')
     app_d, db_d = tmp_path / 'bundle' / 'app', tmp_path / 'bundle' / 'db'
     assert set(out['products']) == {'core', 'steuer'}
     core_env = (app_d / 'secrets' / 'dev' / 'core.env').read_text()
     assert 'EASE_OWNER_ISSUER=https://auth.dev.ease-ai.de' in core_env and 'EASE_OWNER_SUBJECT=test-owner-subject' in core_env and 'EASE_SURFACE=core' in core_env
+    assert 'EASE_SITES_CNAME=sites.dev.ease-ai.de' in core_env and 'EASE_SITES_IP=2.31.213.161' in core_env
     prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
     core_env2 = (app_d / 'secrets' / 'dev' / 'core.env').read_text()
     assert 'EASE_OWNER_ISSUER=https://auth.dev.ease-ai.de' in core_env2 and 'EASE_OWNER_SUBJECT=test-owner-subject' in core_env2 and 'EASE_SURFACE=core' in core_env2
+    assert 'EASE_SITES_CNAME=sites.dev.ease-ai.de' in core_env2 and 'EASE_SITES_IP=2.31.213.161' in core_env2
     caddy_txt = (app_d / 'Caddyfile').read_text()
     assert 'mode verify_if_given' in caddy_txt and 'pem_file /etc/caddy/admin-ca.pem' in caddy_txt and '{tls_client_subject}' in caddy_txt
     assert './certs/admin-ca.pem:/etc/caddy/admin-ca.pem:ro' in yaml.safe_load((app_d / 'compose.yaml').read_text())['services']['caddy']['volumes']
