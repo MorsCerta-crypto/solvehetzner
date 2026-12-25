@@ -269,7 +269,7 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
     tls_line = '  tls /certs/leaf.pem /certs/leaf.key\n' if is_local else ''
     blocks = []
     if has_kanzlei and not is_local: blocks.append('{\n  on_demand_tls {\n    ask http://kanzlei:8000/internal/caddy/allow\n  }\n}')
-    blocks.append(f'{auth_host} {{\n{tls_line}  handle /ui/v2/login* {{\n    reverse_proxy zitadel-login:3000\n  }}\n  handle {{\n    reverse_proxy h2c://zitadel:8080\n  }}\n}}')
+    blocks.append(f'{auth_host} {{\n{tls_line}  handle /favicon.ico {{\n    respond 204\n  }}\n  handle /ui/v2/login* {{\n    reverse_proxy zitadel-login:3000\n  }}\n  handle {{\n    reverse_proxy h2c://zitadel:8080\n  }}\n}}')
     if is_local:
         blocks.append(f'{_env_host(f"mail.{domain}", env)} {{\n{tls_line}  reverse_proxy mailpit:8025\n}}')
         blocks.append(f'{_env_host(f"s3.{domain}", env)} {{\n{tls_line}  reverse_proxy s3:8333\n}}')

@@ -201,6 +201,7 @@ def test_ops_render_stack_deploy_and_worm_restore(tmp_path):
     assert 'ease-mail-relay' not in svcs
     assert svcs['ease-llm-relay']['image'].startswith('${EASE_IMAGE_EASE_LLM_RELAY:-ghcr.io/morscerta-crypto/')
     assert './llm-relay.json:/etc/ease/llm-relay.json:ro' in svcs['ease-llm-relay']['volumes']
+    assert 'handle /favicon.ico {\n    respond 204\n  }' in stack['caddyfile']
     assert 'handle /ui/v2/login*' in stack['caddyfile'] and 'reverse_proxy zitadel-login:3000' in stack['caddyfile']
     assert 'reverse_proxy pypi-proxy:8080' in stack['caddyfile'] and 'header_up -Authorization' in stack['caddyfile']
     assert 'on_demand_tls' not in stack['caddyfile'] and 'sign_s3_request' in stack['pypi_proxy']
