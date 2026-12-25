@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 from .models import ResultList
 from .ops import _env_host, discover_products, restore_drill
-from .remote import REMOTE_APP_DIR, normalize_env, ssh_run
+from .remote import REMOTE_APP_DIR, normalize_env, ssh_run, target_nodes
 
 # %% #426ea211
 def _default_domains(env:str, workspace:str|Path='.', domain:str='ease-ai.de')->list[str]:
@@ -74,30 +74,38 @@ def tls_check(
 # %% #da587f50
 def caddy_reload(
     env:str='dev', # Target environment (`dev` or `prod`)
-    *, stack_dir:str=REMOTE_APP_DIR, # Remote Compose directory on app node
-    node:str='app-1', # Target app node running Caddy
+    *, stack_dir:str=REMOTE_APP_DIR, # Remote Compose directory on app nodes
+    node:str=None, # Target app node, CSV, `'all'`, or `None` for all app nodes in `env`
     validate_only:bool=False, # Validate Caddyfile without reloading
+    app_host:str=None, # Explicit bastion/app host
     open_ssh:bool=False, # Temporarily open `/32` SSH rule via `ephemeral_ssh_access`
     ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN` when `open_ssh=True`
     dry_run:bool=False, # Preview commands without executing over SSH
     runner=None, # Optional `ssh_run` test hook
 )->dict:
-    "Validate the remote Caddyfile and reload Caddy only if validation passes."
+    "Validate the remote Caddyfile and reload Caddy across target app nodes only if validation passes."
     senv = normalize_env(env)
     val_cmd = f'cd {shlex.quote(stack_dir)} && docker compose exec -T caddy caddy validate --config /etc/caddy/Caddyfile'
     rel_cmd = f'cd {shlex.quote(stack_dir)} && docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile'
-    if dry_run: return dict(env=senv, node=node, validate_cmd=val_cmd, reload_cmd=None if validate_only else rel_cmd,
-        status='DRY_RUN', dry_run=True)
-    vres = ssh_run(val_cmd, env=senv, node=node, open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
-    if vres['returncode'] != 0:
-        err = (vres.get('stderr') or vres.get('stdout') or '').strip()[:300]
-        return dict(env=senv, node=node, validated=False, reloaded=False, status='FAIL', error=err)
-    if validate_only: return dict(env=senv, node=node, validated=True, reloaded=False, status='PASS')
-    rres = ssh_run(rel_cmd, env=senv, node=node, open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
-    if rres['returncode'] != 0:
-        err = (rres.get('stderr') or rres.get('stdout') or '').strip()[:300]
-        return dict(env=senv, node=node, validated=True, reloaded=False, status='FAIL', error=err)
-    return dict(env=senv, node=node, validated=True, reloaded=True, status='PASS')
+    tgt = target_nodes(senv, node, role='app')
+    def _one(nd):
+        if dry_run: return dict(env=senv, node=nd, validate_cmd=val_cmd, reload_cmd=None if validate_only else rel_cmd,
+            status='DRY_RUN', dry_run=True)
+        vres = ssh_run(val_cmd, env=senv, node=nd, app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
+        if vres['returncode'] != 0:
+            err = (vres.get('stderr') or vres.get('stdout') or '').strip()[:300]
+            return dict(env=senv, node=nd, validated=False, reloaded=False, status='FAIL', error=err)
+        if validate_only: return dict(env=senv, node=nd, validated=True, reloaded=False, status='PASS')
+        rres = ssh_run(rel_cmd, env=senv, node=nd, app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
+        if rres['returncode'] != 0:
+            err = (rres.get('stderr') or rres.get('stdout') or '').strip()[:300]
+            return dict(env=senv, node=nd, validated=True, reloaded=False, status='FAIL', error=err)
+        return dict(env=senv, node=nd, validated=True, reloaded=True, status='PASS')
+    if len(tgt) == 1: return _one(tgt[0])
+    per_node = {nd: _one(nd) for nd in tgt}
+    st = 'DRY_RUN' if dry_run else ('PASS' if all(r['status'] == 'PASS' for r in per_node.values()) else 'FAIL')
+    return dict(env=senv, nodes=per_node, validated=all(r.get('validated') for r in per_node.values()),
+        reloaded=all(r.get('reloaded') for r in per_node.values()), status=st, dry_run=dry_run)
 
 # %% #ba4650ea
 def auth_check(
@@ -316,46 +324,53 @@ def _protected_digests_from_history(text:str, keep_last:int=3)->set[str]:
 def docker_prune(
     env:str='dev', # Target environment (`dev` or `prod`)
     *, keep_last:int=3, # Keep at least the last N deployed digests per product from deploy history
-    history_path:str=f'{REMOTE_APP_DIR}/deploy-history.jsonl', # Path to deploy history JSONL on the app node
-    node:str='app-1', # Target app node
+    history_path:str=f'{REMOTE_APP_DIR}/deploy-history.jsonl', # Path to deploy history JSONL on app nodes
+    node:str=None, # Target app node, CSV, `'all'`, or `None` for all app nodes in `env`
     open_ssh:bool=False, # Temporarily open `/32` SSH rule via `ephemeral_ssh_access`
     ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN` when `open_ssh=True`
     dry_run:bool=False, # Preview removable image IDs without deleting anything
     runner=None, # Optional `ssh_run` test hook
 )->dict:
-    "Prune unused Docker images and old build cache while protecting running containers and recent rollback digests."
+    "Prune unused Docker images and old build cache across app nodes while protecting running containers and rollback digests."
     senv = normalize_env(env)
-    hres = ssh_run(f'cat {shlex.quote(history_path)} 2>/dev/null || true', env=senv, node=node,
-        open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
-    protected_digests = _protected_digests_from_history(hres.get('stdout', ''), keep_last=keep_last)
-    running_res = ssh_run("docker ps -a --format '{{.Image}}'", env=senv, node=node,
-        open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
-    running_refs = {l.strip() for l in running_res.get('stdout', '').splitlines() if l.strip()}
-    img_res = ssh_run("docker images --no-trunc --format '{{.ID}}|{{.Repository}}|{{.Tag}}|{{.Digest}}'", env=senv, node=node,
-        open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
-    candidates, kept = [], []
-    for line in img_res.get('stdout', '').splitlines():
-        parts = line.strip().split('|')
-        if len(parts) != 4: continue
-        iid, repo, tag, dig = parts
-        ref = f'{repo}:{tag}' if tag and tag != '<none>' else repo
-        full_dig = f'{repo}@{dig}' if dig and dig != '<none>' else ''
-        is_protected = (iid in running_refs or ref in running_refs or full_dig in running_refs
-            or dig in protected_digests or full_dig in protected_digests)
-        if is_protected: kept.append(iid)
-        elif iid not in candidates: candidates.append(iid)
-    if dry_run:
-        return dict(env=senv, node=node, protected_digests=len(protected_digests), kept_images=len(set(kept)),
-            removable_images=candidates, status='DRY_RUN', dry_run=True)
-    removed = []
-    if candidates:
-        rm_res = ssh_run(['docker', 'rmi'] + candidates, env=senv, node=node,
+    tgt = target_nodes(senv, node, role='app')
+    def _one(nd):
+        hres = ssh_run(f'cat {shlex.quote(history_path)} 2>/dev/null || true', env=senv, node=nd,
             open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
-        if rm_res['returncode'] == 0: removed = candidates
-    ssh_run(['docker', 'builder', 'prune', '-f', '--filter', 'until=168h'], env=senv, node=node,
-        open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
-    return dict(env=senv, node=node, protected_digests=len(protected_digests), kept_images=len(set(kept)),
-        removed_images=removed, status='PASS', dry_run=False)
+        protected_digests = _protected_digests_from_history(hres.get('stdout', ''), keep_last=keep_last)
+        running_res = ssh_run("docker ps -a --format '{{.Image}}'", env=senv, node=nd,
+            open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
+        running_refs = {l.strip() for l in running_res.get('stdout', '').splitlines() if l.strip()}
+        img_res = ssh_run("docker images --no-trunc --format '{{.ID}}|{{.Repository}}|{{.Tag}}|{{.Digest}}'", env=senv, node=nd,
+            open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
+        candidates, kept = [], []
+        for line in img_res.get('stdout', '').splitlines():
+            parts = line.strip().split('|')
+            if len(parts) != 4: continue
+            iid, repo, tag, dig = parts
+            ref = f'{repo}:{tag}' if tag and tag != '<none>' else repo
+            full_dig = f'{repo}@{dig}' if dig and dig != '<none>' else ''
+            is_protected = (iid in running_refs or ref in running_refs or full_dig in running_refs
+                or dig in protected_digests or full_dig in protected_digests)
+            if is_protected: kept.append(iid)
+            elif iid not in candidates: candidates.append(iid)
+        if dry_run:
+            return dict(env=senv, node=nd, protected_digests=len(protected_digests), kept_images=len(set(kept)),
+                removable_images=candidates, status='DRY_RUN', dry_run=True)
+        removed = []
+        if candidates:
+            rm_res = ssh_run(['docker', 'rmi'] + candidates, env=senv, node=nd,
+                open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
+            if rm_res['returncode'] == 0: removed = candidates
+        ssh_run(['docker', 'builder', 'prune', '-f', '--filter', 'until=168h'], env=senv, node=nd,
+            open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
+        return dict(env=senv, node=nd, protected_digests=len(protected_digests), kept_images=len(set(kept)),
+            removed_images=removed, status='PASS', dry_run=False)
+    if len(tgt) == 1: return _one(tgt[0])
+    per_node = {nd: _one(nd) for nd in tgt}
+    key = 'removable_images' if dry_run else 'removed_images'
+    agg = list(dict.fromkeys(i for r in per_node.values() for i in r.get(key, [])))
+    return dict(env=senv, nodes=per_node, **{key: agg}, status='DRY_RUN' if dry_run else 'PASS', dry_run=dry_run)
 
 # %% #6cc0d1ee
 def drill_alert(

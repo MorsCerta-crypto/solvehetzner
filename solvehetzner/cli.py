@@ -78,6 +78,7 @@ deploy.history ops:deploy_history
 deploy.rollback ops:rollback
 ops.maintenance ops:maintenance
 ops.restart ops:restart_service
+ops.sync-stack ops:sync_stack
 infra.tls-check infra:tls_check
 infra.caddy-reload infra:caddy_reload
 infra.auth-check infra:auth_check
@@ -268,7 +269,8 @@ def main(
     description:str=None, # Snapshot description (`create-snapshot`)
     message:str=None, # Maintenance or drill alert message
     reason:str=None, # Backup reason label (`backup now`)
-    node:str=None, # Target node (`app-1`, `app-2`, `db-1`, `obs-1`)
+    node:str=None, # Target node (`app-1`, `app-2`, `db-1`, `obs-1`, CSV, or `all`)
+    role:str=None, # Target server role (`ops sync-stack`: `app`, `obs`, or `db`)
     workspace:str='.', # Workspace root containing `*/ease/product.yaml`
     firewall_name:str=None, # Explicit Hetzner firewall name (`fw-clean-ssh`)
     ntfy_url:str=None, # Explicit ntfy webhook URL (`drill alert`)
@@ -282,7 +284,8 @@ def main(
     resize_fs:bool=False, # Run online `resize2fs` after volume resize
     validate_only:bool=False, # Validate Caddyfile without reloading
     allow_unbacked_volumes:bool=False, # Allow root-disk snapshot on servers with attached volumes (`create-snapshot`)
-    confirm:bool=False, # Explicit confirmation for destructive DB/restore/repair ops
+    apply:bool=False, # Apply rendered stack config changes (`ops sync-stack`)
+    confirm:bool=False, # Explicit confirmation for destructive DB/restore/repair/prod-sync ops
     dry_run:bool=False, # Dry-run mutating ops without executing changes
 ):
     "Privacy-safe Hetzner Cloud inspection, incident triage, DB recovery, and gated ops CLI."

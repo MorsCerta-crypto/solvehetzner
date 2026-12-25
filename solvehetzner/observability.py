@@ -17,7 +17,7 @@ from fastcore.basics import AttrDict
 from .client import HetznerError, assert_read_only
 from .models import ResultList, md_badge, md_table, trunc
 from .redact import Redactor
-from .remote import COMPOSE_FILE, OBS_PORTS, REMOTE_APP_DIR, find_product, normalize_env, ssh_run, ssh_tunnel
+from .remote import COMPOSE_FILE, OBS_PORTS, REMOTE_APP_DIR, find_product, normalize_env, ssh_run, ssh_tunnel, target_nodes
 
 # %% #o0000007
 _all_ = ['METRIC_PRESETS']
@@ -460,34 +460,40 @@ def inspect_service(
 # %% #o0000035
 def inspect_diff_config(
     *, env:str='dev', # Target environment (`dev` or `prod`)
-    node:str='app-1', # Target Hetzner node
+    node:str=None, # Target Hetzner node, CSV, `'all'`, or `None` for all app nodes in `env`
     workspace:str|Path='.', # Workspace root containing `*/ease/product.yaml`
     compose_dir:str=REMOTE_APP_DIR, # Compose project directory on the host
     open_ssh:bool=False, # Temporarily open `/32` SSH rule
     runner=None, # Optional test hook passed to `ssh_run`
     **ssh_kw,
 )->dict:
-    "Compare live `/srv/ease/{compose.yaml,Caddyfile,config.alloy}` on `app-1` against `render_stack`."
+    "Compare live `/srv/ease/{compose.yaml,Caddyfile,config.alloy}` across app nodes against `render_stack`."
     from solvehetzner.ops import render_stack
     senv = normalize_env(env)
     rendered = render_stack(workspace, env=senv)
     expected = {COMPOSE_FILE: yaml.safe_dump(rendered['compose'], sort_keys=False),
         'Caddyfile': rendered['caddyfile'], 'config.alloy': rendered['alloy']}
-    files, drifted = {}, []
-    for fname, exp_txt in expected.items():
-        path = f'{compose_dir.rstrip("/")}/{fname}'
-        res = _run_node(f'cat {shlex.quote(path)}', env=senv, node=node, open_ssh=open_ssh, check=False, runner=runner, **ssh_kw)
-        if res.get('returncode', 0) != 0:
-            files[fname] = dict(drifted=True, missing=True, diff='')
-            drifted.append(fname)
-            continue
-        live_txt = res.get('stdout', '')
-        diff_lines = list(difflib.unified_diff(live_txt.splitlines(), exp_txt.splitlines(),
-            fromfile=f'live:{fname}', tofile=f'rendered:{fname}', lineterm='', n=2))
-        has_drift = bool(diff_lines)
-        if has_drift: drifted.append(fname)
-        files[fname] = dict(drifted=has_drift, missing=False, diff='\n'.join(diff_lines[:80]))
-    return dict(env=senv, node=node, drifted=drifted, ok=not drifted, files=files)
+    tgt = target_nodes(senv, node, role='app')
+    def _one(nd):
+        files, drifted = {}, []
+        for fname, exp_txt in expected.items():
+            path = f'{compose_dir.rstrip("/")}/{fname}'
+            res = _run_node(f'cat {shlex.quote(path)}', env=senv, node=nd, open_ssh=open_ssh, check=False, runner=runner, **ssh_kw)
+            if res.get('returncode', 0) != 0:
+                files[fname] = dict(drifted=True, missing=True, diff='')
+                drifted.append(fname)
+                continue
+            live_txt = res.get('stdout', '')
+            diff_lines = list(difflib.unified_diff(live_txt.splitlines(), exp_txt.splitlines(),
+                fromfile=f'live:{fname}', tofile=f'rendered:{fname}', lineterm='', n=2))
+            has_drift = bool(diff_lines)
+            if has_drift: drifted.append(fname)
+            files[fname] = dict(drifted=has_drift, missing=False, diff='\n'.join(diff_lines[:80]))
+        return dict(env=senv, node=nd, drifted=drifted, ok=not drifted, files=files)
+    if len(tgt) == 1: return _one(tgt[0])
+    per_node = {nd: _one(nd) for nd in tgt}
+    drifted_all = sorted({f for r in per_node.values() for f in r['drifted']})
+    return dict(env=senv, nodes=per_node, drifted=drifted_all, ok=all(r['ok'] for r in per_node.values()))
 
 # %% #o0000038
 class TriageReport(AttrDict):

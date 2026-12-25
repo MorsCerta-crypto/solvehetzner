@@ -16,7 +16,8 @@ from importlib.resources import files as pkg_files
 from pathlib import Path
 import yaml
 from fastcore.script import call_parse
-from .ops import (_DEV_MAILPIT_CA_PATH, _env_host, backup_worm, discover_products, normalize_pkg, render_stack, restore_drill_local)
+from .ops import (_DEV_MAILPIT_CA_PATH, _env_host, _render_db_compose, backup_worm,
+    discover_products, normalize_pkg, render_stack, restore_drill_local)
 from .remote import COMPOSE_FILE
 
 # %% #477d11a4
@@ -967,9 +968,7 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
         (sdir / f'{name}.timer').write_text(sched['timer'])
     for p in products: _product_env_files(env_dir, p, creds, domain, 'live', env=env, db_host=db_host,
         s3_access_key=ak, s3_secret_key=sk, owner_issuer=owner_issuer, owner_subject=owner_subject, surface=surface)
-    pg_hc = dict(test=['CMD-SHELL', 'pg_isready -U postgres'], interval='3s', timeout='3s', retries=40)
-    db_compose = dict(services=dict(postgres=dict(image='postgres:17', restart='unless-stopped', env_file=['./postgres.env'],
-        ports=[f'{db_host}:5432:5432'], volumes=['${PG_DATA_DIR:-/var/lib/postgresql/pgdata}:/var/lib/postgresql/data'], healthcheck=pg_hc)))
+    db_compose = _render_db_compose(db_host)
     (db_dir / COMPOSE_FILE).write_text(yaml.safe_dump(db_compose, sort_keys=False))
     _write_env(db_dir / 'postgres.env', dict(POSTGRES_USER='postgres', POSTGRES_PASSWORD=creds['postgres_password']))
     _write_env(db_dir / 'backup.env', dict(DATABASE_URL=_pg_url('postgres', creds['postgres_password'], 'ease_core', host=db_host),

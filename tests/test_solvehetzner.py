@@ -193,7 +193,7 @@ def test_ops_render_stack_deploy_and_worm_restore(tmp_path):
     assert '--tlsMode' in svcs['zitadel']['command'] and 'start-from-init' in svcs['zitadel']['command']
     assert './certs/ca-bundle.crt:/etc/ease/ca-bundle.crt:ro' in svcs['zitadel']['volumes']
     assert svcs['zitadel']['environment']['SSL_CERT_FILE'] == '/etc/ease/ca-bundle.crt'
-    assert svcs['zitadel-login']['image'] == 'ghcr.io/zitadel/zitadel-login:latest'
+    assert svcs['zitadel-login']['image'].startswith('ghcr.io/zitadel/zitadel-login@sha256:') and ':latest' not in svcs['zitadel']['image']
     assert svcs['zitadel-login']['environment']['CUSTOM_REQUEST_HEADERS'] == 'Host:auth.dev.ease-ai.de'
     assert 'mailpit' in svcs and 'mailpit_data' in stack['compose']['volumes']
     assert './certs/root.crt:/etc/ease/mailpit-ca.crt:ro' in svcs['legal']['volumes']
@@ -773,3 +773,84 @@ def test_phase1_upgrade_hardening(tmp_path):
         with pytest.raises(RuntimeError, match='backup now'): create_snapshot(10, 'pre-upgrade', ops_token='tok')
         assert create_snapshot(10, 'root-only', ops_token='tok', allow_unbacked_volumes=True)['image_id'] == 501
         assert create_snapshot(11, 'app-snap', ops_token='tok')['image_id'] == 502
+
+
+def test_phase2_upgrade_hardening(tmp_path):
+    from pathlib import Path
+    import shlex, subprocess, sys
+    from solvehetzner.infra import caddy_reload, docker_prune
+    from solvehetzner.observability import inspect_diff_config
+    from solvehetzner.ops import STACK_IMAGES, check_stack_images, deploy, sync_stack
+    from solvehetzner.remote import COMPOSE_FILE, resolve_host, resolve_nodes
+
+    ws = tmp_path / 'ws'
+    (ws / 'steuer' / 'ease').mkdir(parents=True)
+    (ws / 'steuer' / 'ease' / 'product.yaml').write_text(_STEUER_YAML)
+    (ws / 'ease-infra' / 'hetzner').mkdir(parents=True)
+    (ws / 'ease-infra' / 'hetzner' / 'variables.tf').write_text('variable "postgres_version" {\n  default = "17"\n}\n')
+    chk = check_stack_images(ws)
+    assert chk['ok'] and chk['postgres_tf_version'] == '17' and all(':latest' not in v for v in STACK_IMAGES.values())
+    (ws / 'ease-infra' / 'hetzner' / 'variables.tf').write_text('variable "postgres_version" {\n  default = "18"\n}\n')
+    assert not check_stack_images(ws)['ok']
+
+    with respx.mock(assert_all_called=False) as rs:
+        srvs = [dict(name='ease-prod-db-1', labels=dict(environment='prod', role='db'), private_net=[dict(ip='10.24.0.200')]),
+            dict(name='ease-prod-db-steuer', labels=dict(environment='prod', role='db'), private_net=[dict(ip='10.24.0.201')])]
+        rs.get('https://api.hetzner.cloud/v1/servers').mock(return_value=httpx.Response(200, json=dict(servers=srvs)))
+        assert resolve_nodes('prod', 'db', token='tok', use_cache=False) == ['db-1', 'db-steuer']
+        info = resolve_host('prod', 'db-steuer', app_host='1.2.3.4', auto_ip=False)
+        assert info['private_ip'] == '10.24.0.201' and info['jump'] == 'easeops@1.2.3.4'
+
+    d1, d2 = 'ghcr.io/morscerta-crypto/steuer@sha256:' + '1' * 64, 'ghcr.io/morscerta-crypto/steuer@sha256:' + '2' * 64
+    ssh_log = []
+    def _deploy_ssh(argv, inp, to):
+        ssh_log.append((argv[-2], argv[-1]))
+        return dict(returncode=0, stdout='', stderr='')
+    hc_calls = {'n': 0}
+    with respx.mock(assert_all_called=False) as rs:
+        def _hc(req):
+            hc_calls['n'] += 1
+            return httpx.Response(200 if hc_calls['n'] == 1 else 500)
+        rs.get('https://steuer.ease-ai.de/health/ready').mock(side_effect=_hc)
+        with pytest.raises(RuntimeError, match='Healthcheck failed'):
+            deploy('steuer', d2, previous_digest=d1, env='prod', migration_cmd=['migrate'], allow_no_backup=True,
+                health_url='https://steuer.ease-ai.de/health/ready', health_retries=1, health_backoff=0,
+                remote=True, app_host='1.2.3.4', ssh_runner=_deploy_ssh)
+    mig_runs = [c for c in ssh_log if 'migrate' in c[1]]
+    rb_runs = [c for c in ssh_log if '--force-recreate' in c[1]]
+    assert len(mig_runs) == 1 and len(rb_runs) == 2 and {c[0] for c in rb_runs} == {'easeops@1.2.3.4', 'easeops@10.24.0.11'}
+    assert not any('python3 -c' in c[1] for c in ssh_log)
+
+    live_dir = tmp_path / 'srv_ease'
+    live_dir.mkdir()
+    (live_dir / 'Caddyfile').write_text('old-caddy\n')
+    (live_dir / COMPOSE_FILE).write_text('old-compose\n')
+    orig_ino = (live_dir / 'Caddyfile').stat().st_ino
+    with pytest.raises(RuntimeError, match='confirm=True'): sync_stack(ws, env='prod', apply=True)
+    fail_val = {'on': True}
+    def _sync_ssh(argv, inp, to):
+        cmd = argv[-1]
+        if 'python3 -c' in cmd:
+            subprocess.run([sys.executable, *shlex.split(cmd)[1:]], input=inp, text=True, check=True)
+            return dict(returncode=0, stdout='', stderr='')
+        if cmd.startswith('cat '):
+            p = Path(shlex.split(cmd)[1])
+            return dict(returncode=0, stdout=p.read_text(), stderr='') if p.is_file() else dict(returncode=1, stdout='', stderr='missing')
+        if 'caddy validate' in cmd and fail_val['on']: return dict(returncode=1, stdout='', stderr='bad caddyfile')
+        return dict(returncode=0, stdout='', stderr='')
+    dry_sync = sync_stack(ws, env='dev', stack_dir=str(live_dir), app_host='1.2.3.4', runner=_sync_ssh)
+    assert dry_sync['drifted'] and not dry_sync['results']['app-1']['applied'] and (live_dir / 'Caddyfile').read_text() == 'old-caddy\n'
+    with pytest.raises(RuntimeError, match='Caddyfile validation failed'):
+        sync_stack(ws, env='dev', stack_dir=str(live_dir), apply=True, app_host='1.2.3.4', runner=_sync_ssh)
+    assert (live_dir / 'Caddyfile').read_text() == 'old-caddy\n' and (live_dir / 'Caddyfile').stat().st_ino == orig_ino
+    fail_val['on'] = False
+    ok_sync = sync_stack(ws, env='dev', stack_dir=str(live_dir), apply=True, app_host='1.2.3.4', runner=_sync_ssh)
+    assert ok_sync['results']['app-1']['applied'] and 'auth.dev.ease-ai.de' in (live_dir / 'Caddyfile').read_text() and (live_dir / 'Caddyfile').stat().st_ino == orig_ino
+    db_sync = sync_stack(ws, env='prod', role='db', node='db-steuer', app_host='1.2.3.4', runner=lambda a, i, t: dict(returncode=1, stdout='', stderr=''))
+    assert db_sync['results']['db-steuer']['drifted'] == [COMPOSE_FILE] and '10.24.0.201:5432:5432' in db_sync['results']['db-steuer']['files'][COMPOSE_FILE]['diff']
+    assert COMPOSE_FILE in sync_stack(ws, env='dev', role='obs', app_host='1.2.3.4', runner=lambda a, i, t: dict(returncode=1, stdout='', stderr=''))['results']['obs-1']['drifted']
+
+    cr = caddy_reload('prod', dry_run=True)
+    dp = docker_prune('prod', dry_run=True, runner=lambda a, i, t: dict(returncode=0, stdout='', stderr=''))
+    dc = inspect_diff_config(env='prod', workspace=ws, runner=lambda a, i, t: dict(returncode=1, stdout='', stderr=''))
+    assert set(cr['nodes']) == {'app-1', 'app-2'} and set(dp['nodes']) == {'app-1', 'app-2'} and set(dc['nodes']) == {'app-1', 'app-2'}

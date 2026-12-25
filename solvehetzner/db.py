@@ -17,7 +17,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 from .models import ResultList
 from .ops import backup_worm, decrypt_backup, restore_drill
 from .redact import default_redactor
-from .remote import COMPOSE_FILE, REMOTE_APP_DIR, find_product, normalize_env, ssh_run, ssh_tunnel
+from .remote import COMPOSE_FILE, REMOTE_APP_DIR, find_product, normalize_env, ssh_run, ssh_tunnel, target_nodes
 from .storage import S3_ENDPOINTS, s3_client as _make_s3_client
 
 # %% #db00007
@@ -525,6 +525,11 @@ def _restore_bytes_to_db(target_db:str, dump_bytes:bytes, *, admin_db_url:str, r
     ssh_run(cmd, env=sql_kw['env'], node=sql_kw['node'], open_ssh=sql_kw['open_ssh'],
         input_text=b64, timeout=1800, runner=sql_kw['ssh_runner'])
 
+# %% #6a4c446d
+def _compose_all(senv:str, action:str, svcs:list[str], *, open_ssh:bool, ssh_runner):
+    cmd = f"cd {shlex.quote(REMOTE_APP_DIR)} && docker compose {action} {' '.join(shlex.quote(s) for s in svcs)}"
+    for nd in target_nodes(senv, None, role='app'): ssh_run(cmd, env=senv, node=nd, open_ssh=open_ssh, runner=ssh_runner)
+
 # %% #db00039
 def db_restore(
     db_name:str, # Target PostgreSQL database name
@@ -578,7 +583,7 @@ def db_restore(
     if maintenance_fn: maintenance_fn(product or db, True)
     done.append('maintenance_on')
     if stop_fn: stop_fn(svcs)
-    elif svcs: ssh_run(f"cd {shlex.quote(REMOTE_APP_DIR)} && docker compose stop {' '.join(shlex.quote(s) for s in svcs)}", env=senv, node='app-1', open_ssh=open_ssh, runner=ssh_runner)
+    elif svcs: _compose_all(senv, 'stop', svcs, open_ssh=open_ssh, ssh_runner=ssh_runner)
     done.append('stop_services')
     pre_bk = backup_now(db, bucket=bkt, env=senv, db_url=admin_db_url or None, key=key, reason='pre-restore',
         endpoint_url=ep, region=region, prefix=prefix, s3_client=s3, dump_fn=dump_fn, node=node, open_ssh=open_ssh, ssh_runner=ssh_runner)
@@ -593,7 +598,7 @@ def db_restore(
     _swap_databases(db, staging_db, old_db, **sql_kw)
     done.append('atomic_swap')
     if start_fn: start_fn(svcs)
-    elif svcs: ssh_run(f"cd {shlex.quote(REMOTE_APP_DIR)} && docker compose start {' '.join(shlex.quote(s) for s in svcs)}", env=senv, node='app-1', open_ssh=open_ssh, runner=ssh_runner)
+    elif svcs: _compose_all(senv, 'start', svcs, open_ssh=open_ssh, ssh_runner=ssh_runner)
     health_ok = bool(health_fn(product or db)) if health_fn else True
     if maintenance_fn and health_ok: maintenance_fn(product or db, False)
     done.append('start_and_verify')
