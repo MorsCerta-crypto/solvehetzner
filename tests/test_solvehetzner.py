@@ -400,9 +400,21 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     (ws / 'rsc' / 'ease' / 'product.yaml').write_text(_CORE_YAML)
     (ws / 'steuerberater-platform' / 'ease').mkdir(parents=True)
     (ws / 'steuerberater-platform' / 'ease' / 'product.yaml').write_text(_STEUER_YAML)
-    out = prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
+    out = prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk',
+        owner_subject='test-owner-subject', surface='core')
     app_d, db_d = tmp_path / 'bundle' / 'app', tmp_path / 'bundle' / 'db'
     assert set(out['products']) == {'core', 'steuer'}
+    core_env = (app_d / 'secrets' / 'dev' / 'core.env').read_text()
+    assert 'EASE_OWNER_ISSUER=https://auth.dev.ease-ai.de' in core_env and 'EASE_OWNER_SUBJECT=test-owner-subject' in core_env and 'EASE_SURFACE=core' in core_env
+    prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
+    core_env2 = (app_d / 'secrets' / 'dev' / 'core.env').read_text()
+    assert 'EASE_OWNER_ISSUER=https://auth.dev.ease-ai.de' in core_env2 and 'EASE_OWNER_SUBJECT=test-owner-subject' in core_env2 and 'EASE_SURFACE=core' in core_env2
+    caddy_txt = (app_d / 'Caddyfile').read_text()
+    assert 'mode verify_if_given' in caddy_txt and 'pem_file /etc/caddy/admin-ca.pem' in caddy_txt and '{tls_client_subject}' in caddy_txt
+    assert './certs/admin-ca.pem:/etc/caddy/admin-ca.pem:ro' in yaml.safe_load((app_d / 'compose.yaml').read_text())['services']['caddy']['volumes']
+    from solvehetzner.local_stack import ensure_admin_mtls
+    mtls = ensure_admin_mtls(tmp_path / 'admin-mtls', env='dev', client_cn='admin@ease-ai.de', p12_password='pw')
+    assert all(p.is_file() for p in mtls.values()) and (mtls['ca_key'].stat().st_mode & 0o777) == 0o600
     assert (app_d / 'pypi_proxy.py').is_file() and (app_d / 'bootstrap-app.sh').stat().st_mode & 0o111
     assert 'PYPI_S3_BUCKET=ease-pypi' in (app_d / 'secrets' / 'dev' / 'pypi-proxy.env').read_text()
     assert "PYPI_HASH='$2a$14$hash'" in (app_d / 'secrets' / 'dev' / 'caddy.env').read_text()
@@ -703,6 +715,15 @@ async def test_incident_guards_restore_rollback_and_cli_dispatch(tmp_path):
     sc = secrets_check(env='prod', product='steuer', workspace=ws,
         runner=lambda argv, inp, to: dict(returncode=0, stdout='DATABASE_URL=0\n', stderr=''))
     assert sc['status'] == 'FAIL' and 'DATABASE_URL' in sc['products'][0]['empty']
+    (ws / 'rsc' / 'ease').mkdir(parents=True)
+    (ws / 'rsc' / 'ease' / 'product.yaml').write_text(_CORE_YAML)
+    (ws / 'secrets').mkdir(exist_ok=True)
+    (ws / 'secrets' / 'core.env').write_text('EASE_OIDC_ISSUER=https://auth.dev.ease-ai.de\nEASE_OWNER_ISSUER=https://wrong\nEASE_OWNER_SUBJECT=42\n')
+    sc_bad = secrets_check(env='local', product='core', workspace=ws, stack_dir=str(ws))
+    assert sc_bad['status'] == 'FAIL' and not sc_bad['products'][0]['owner_issuer_match'] and any('EASE_OWNER_ISSUER!=EASE_OIDC_ISSUER' in i for i in sc_bad['issues'])
+    (ws / 'secrets' / 'core.env').write_text('EASE_OIDC_ISSUER=https://auth.dev.ease-ai.de\nEASE_OWNER_ISSUER=https://auth.dev.ease-ai.de\nEASE_OWNER_SUBJECT=42\n')
+    sc_ok = secrets_check(env='local', product='core', workspace=ws, stack_dir=str(ws))
+    assert sc_ok['status'] == 'PASS' and sc_ok['products'][0]['owner_issuer_match']
     pr = docker_prune(env='prod', keep_last=1, history_path=str(hist), dry_run=True,
         runner=lambda argv, inp, to: dict(returncode=0, stdout=f'id1 {d1}\nid2 {d2}\n', stderr=''))
     assert pr['dry_run'] is True

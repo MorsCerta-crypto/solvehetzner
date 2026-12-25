@@ -150,6 +150,7 @@ def _expected_secret_keys(prod:dict)->list[str]:
     keys.update((raw.get('web') or {}).get('secret_names') or [])
     for w in raw.get('workers') or []: keys.update(w.get('secret_names') or [])
     keys.update((raw.get('database') or {}).get('migration_secret_names') or [])
+    if prod.get('id') == 'core': keys.update(('EASE_OWNER_ISSUER', 'EASE_OWNER_SUBJECT'))
     return sorted(str(k) for k in keys if k)
 
 def _parse_key_flags(text:str)->dict[str, bool]:
@@ -164,7 +165,7 @@ def _parse_key_flags(text:str)->dict[str, bool]:
 
 # %% #406d7074
 def _local_secret_flags(stack_dir:str, pid:str)->dict[str, bool]:
-    flags = {}
+    flags, vals = {}, {}
     sec_dir = Path(stack_dir) / 'secrets'
     if not sec_dir.is_dir() and stack_dir == '/srv/ease' and Path('.local-stack/env').is_dir(): sec_dir = Path('.local-stack/env')
     for fp in sorted(sec_dir.glob(f'{pid}*.env')):
@@ -172,19 +173,25 @@ def _local_secret_flags(stack_dir:str, pid:str)->dict[str, bool]:
             ln = ln.strip()
             if not ln or ln.startswith('#') or '=' not in ln: continue
             k, v = ln.split('=', 1)
-            flags[k.strip()] = flags.get(k.strip(), False) or bool(v.strip().strip('"').strip("'"))
+            k, v = k.strip(), v.strip().strip('"').strip("'")
+            flags[k] = flags.get(k, False) or bool(v)
+            if k in ('EASE_OWNER_ISSUER', 'EASE_OIDC_ISSUER') and v: vals[k] = v
+    if pid == 'core': flags['__OWNER_ISSUER_MATCH__'] = bool(vals.get('EASE_OWNER_ISSUER')) and vals.get('EASE_OWNER_ISSUER') == vals.get('EASE_OIDC_ISSUER')
     return flags
 
 def _remote_secret_flags(senv:str, stack_dir:str, pid:str, *, node:str, open_ssh:bool, ops_token:str, runner)->tuple[dict, str]:
     sec_glob = f'{stack_dir.rstrip("/")}/secrets/{senv}/{pid}*.env'
     py_one = f'''import glob
-seen = {{}}
+seen, vals = {{}}, {{}}
 for f in sorted(glob.glob({sec_glob!r})):
     for l in open(f):
         l = l.strip()
         if not l or l.startswith('#') or '=' not in l: continue
         k, v = l.split('=', 1)
-        seen[k.strip()] = seen.get(k.strip(), False) or bool(v.strip().strip(chr(34) + chr(39)))
+        k, v = k.strip(), v.strip().strip(chr(34) + chr(39))
+        seen[k] = seen.get(k, False) or bool(v)
+        if k in ('EASE_OWNER_ISSUER', 'EASE_OIDC_ISSUER') and v: vals[k] = v
+if {pid!r} == 'core': seen['__OWNER_ISSUER_MATCH__'] = bool(vals.get('EASE_OWNER_ISSUER')) and vals.get('EASE_OWNER_ISSUER') == vals.get('EASE_OIDC_ISSUER')
 for k, v in sorted(seen.items()): print(f'{{k}}={{int(v)}}')'''
     res = ssh_run(['python3', '-c', py_one], env=senv, node=node, open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
     if res['returncode'] != 0: return {}, (res.get('stderr') or res.get('stdout') or '').strip()[:200]
@@ -216,10 +223,12 @@ def secrets_check(
             continue
         missing = [k for k in expected if k not in flags]
         empty = [k for k in expected if k in flags and not flags[k]]
-        st = 'PASS' if not missing and not empty else 'FAIL'
-        if st != 'PASS': issues.append(f'{pid}: missing={len(missing)}, empty={len(empty)}')
-        results.append(dict(product=pid, status=st, expected=len(expected), present=len(expected) - len(missing) - len(empty),
-            missing=missing, empty=empty))
+        owner_mismatch = pid == 'core' and 'EASE_OWNER_ISSUER' not in missing and 'EASE_OWNER_ISSUER' not in empty and not flags.get('__OWNER_ISSUER_MATCH__', False)
+        st = 'PASS' if not missing and not empty and not owner_mismatch else 'FAIL'
+        if st != 'PASS': issues.append(f'{pid}: missing={len(missing)}, empty={len(empty)}' + (', EASE_OWNER_ISSUER!=EASE_OIDC_ISSUER' if owner_mismatch else ''))
+        row = dict(product=pid, status=st, expected=len(expected), present=len(expected) - len(missing) - len(empty), missing=missing, empty=empty)
+        if pid == 'core': row['owner_issuer_match'] = bool(flags.get('__OWNER_ISSUER_MATCH__', False))
+        results.append(row)
     return dict(env=senv, status='PASS' if not issues and results else ('WARN' if not results else 'FAIL'),
         products=results, issues=issues)
 
