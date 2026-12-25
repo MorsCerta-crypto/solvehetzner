@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
 import httpx, yaml
 from .storage import S3_ENDPOINTS, normalize_pkg, publish_wheel, s3_client as _make_s3_client
+from .remote import REMOTE_APP_DIR
 
 # %% #91b85a3f
 _all_ = ['publish_wheel', 'normalize_pkg']
@@ -22,7 +23,7 @@ _all_ = ['publish_wheel', 'normalize_pkg']
 # %% #48422f52
 _DIGEST_RE = re.compile(r'@sha256:[0-9a-f]{64}$')
 
-_DEPLOY_HISTORY_FILE = '/srv/ease/deploy-history.jsonl'
+_DEPLOY_HISTORY_FILE = f'{REMOTE_APP_DIR}/deploy-history.jsonl'
 
 _SAFE_DB_RE = re.compile(r'^[a-z][a-z0-9_]{0,62}$')
 
@@ -438,7 +439,7 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
 
 # %% #8376df6d
 def _render_legal_graph_schedule(paused:bool)->dict:
-    cond = '\nConditionPathExists=/srv/ease/app/.legal-graph-batch.enabled' if paused else ''
+    cond = f'\nConditionPathExists={REMOTE_APP_DIR}/.legal-graph-batch.enabled' if paused else ''
     svc = f"""[Unit]
 Description=EASE Legal Graph bounded batch import
 After=docker.service
@@ -446,7 +447,7 @@ Requires=docker.service{cond}
 
 [Service]
 Type=oneshot
-WorkingDirectory=/srv/ease/app
+WorkingDirectory={REMOTE_APP_DIR}
 ExecStart=/usr/bin/docker compose run --rm --no-deps legal-graph
 """
     tmr = f"""[Unit]
@@ -577,8 +578,31 @@ def _verify_and_activate(hc, product:str, digest:str, env:str, health_url:str, r
         hc.post(f"{rsc_url.rstrip('/')}/v1/deployments/activate", json=payload, headers=hdrs).raise_for_status()
 
 # %% #632fa29f
-def _persist_env_var(path:Path, key:str, val:str):
-    lines = path.read_text().splitlines() if path.is_file() else []
+_REMOTE_ENV_PY = r"""import os, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.parent.mkdir(parents=True, exist_ok=True)
+lines = p.read_text().splitlines() if p.is_file() else []
+k, v, out, found = sys.argv[2], sys.argv[3], [], False
+for ln in lines:
+    if '=' in ln and not ln.lstrip().startswith('#') and ln.split('=', 1)[0] == k:
+        out.append(f'{k}={v}'); found = True
+    else: out.append(ln)
+if not found: out.append(f'{k}={v}')
+tmp = p.with_name(f'.{p.name}.{os.getpid()}.tmp')
+tmp.write_text('\n'.join(out) + '\n')
+if p.is_file(): os.chmod(tmp, p.stat().st_mode & 0o777)
+os.replace(tmp, p)
+"""
+
+def _persist_env_var(path:str|Path, key:str, val:str, *, remote:bool=False, env:str='dev',
+    app_host:str=None, open_ssh:bool=False, ops_token:str=None, ssh_runner=None):
+    if remote:
+        from solvehetzner.remote import ssh_run
+        ssh_run(['python3', '-c', _REMOTE_ENV_PY, str(path), key, val], env=env, node='app-1',
+            app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, runner=ssh_runner)
+        return
+    p = Path(path)
+    lines = p.read_text().splitlines() if p.is_file() else []
     out, found = [], False
     for ln in lines:
         if '=' in ln and not ln.lstrip().startswith('#') and ln.split('=', 1)[0] == key:
@@ -586,9 +610,10 @@ def _persist_env_var(path:Path, key:str, val:str):
             found = True
         else: out.append(ln)
     if not found: out.append(f'{key}={val}')
-    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    tmp = p.with_name(f'.{p.name}.{os.getpid()}.tmp')
     tmp.write_text('\n'.join(out) + '\n')
-    os.replace(tmp, path)
+    if p.is_file(): os.chmod(tmp, p.stat().st_mode & 0o777)
+    os.replace(tmp, p)
 
 # %% #b47e22a3
 def _run_deploy_cmd(cmd:list[str], extra_env:dict, steps:list[str], *, dry_run:bool, runner):
@@ -605,13 +630,13 @@ def _resolve_product_meta(product:str, workspace:str|Path=None)->dict:
     return find_product(product, workspace)
 
 def _compose_runner(env:str, *, remote:bool=False, app_host:str=None, open_ssh:bool=False, ops_token:str=None,
-    deploy_dir:str='/srv/ease', runner=None):
+    deploy_dir:str=REMOTE_APP_DIR, runner=None, ssh_runner=None):
     if runner or not remote: return runner
     from solvehetzner.remote import ssh_run
     def _ssh_exec(cmd:list[str], extra_env:dict=None):
         env_pfx = ' '.join(f'{k}={shlex.quote(str(v))}' for k, v in (extra_env or {}).items())
         full = f'cd {shlex.quote(deploy_dir)} && {env_pfx} {shlex.join(cmd)}'.strip()
-        ssh_run(full, env=env, node='app-1', app_host=app_host, open_ssh=open_ssh, ops_token=ops_token)
+        ssh_run(full, env=env, node='app-1', app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, runner=ssh_runner)
     return _ssh_exec
 
 # %% #d5192470
@@ -650,27 +675,32 @@ def deploy(product:str, digest:str, *, previous_digest:str=None, env:str='dev', 
     git_tag:str=None, operator:str=None, history_path:str|Path=None, backup_bucket:str=None, backup_fn=None, db_name:str=None,
     db_url:str=None, backup_key:str|bytes=None, allow_no_backup:bool=False, health_retries:int=3, health_backoff:float=0.5,
     sleep_fn=time.sleep, worker_health_fn=None, remote:bool=False, app_host:str=None, open_ssh:bool=False, ops_token:str=None,
-    deploy_dir:str='/srv/ease', runner=None, http_client=None, dry_run:bool=False)->dict:
+    deploy_dir:str=REMOTE_APP_DIR, rollback_compatible:bool=None, destructive:bool=None,
+    runner=None, ssh_runner=None, http_client=None, dry_run:bool=False)->dict:
     "Deploy a digest-pinned image (web + workers) with pre-migration backup, health retries, rollback, rsc activation, and history."
     if not _DIGEST_RE.search(digest): raise ValueError(f'Image must be @sha256-digest pinned: {digest}')
     if previous_digest and not _DIGEST_RE.search(previous_digest): raise ValueError(f'previous_digest must be @sha256-pinned: {previous_digest}')
     meta = _resolve_product_meta(product, workspace)
+    rb_compat = bool(meta.get('rollback_compatible', True)) if rollback_compatible is None else bool(rollback_compatible)
+    is_destr = bool(meta.get('destructive', False)) if destructive is None else bool(destructive)
+    eff_meta = {**meta, 'rollback_compatible': rb_compat, 'destructive': is_destr}
     workers = list(worker_services) if worker_services is not None else list(meta.get('worker_services') or [])
     mig_cmd = list(migration_cmd) if migration_cmd is not None else (list(meta.get('migration_command') or []) if workspace else None)
     if mig_cmd == []: mig_cmd = None
     if not health_url and workspace and meta.get('hostname'):
         health_url = f"https://{_env_host(meta['hostname'], env)}{meta.get('health_path', '/health/ready')}"
     img_var, services, steps, rolled_back = _image_env_var(product), [product, *workers], [], False
-    eff_runner = _compose_runner(env, remote=remote, app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, deploy_dir=deploy_dir, runner=runner)
+    eff_runner = _compose_runner(env, remote=remote, app_host=app_host, open_ssh=open_ssh, ops_token=ops_token,
+        deploy_dir=deploy_dir, runner=runner, ssh_runner=ssh_runner)
     def _run(cmd:list[str], extra_env:dict=None): _run_deploy_cmd(cmd, extra_env, steps, dry_run=dry_run, runner=eff_runner)
     def _record(status:str, bkp_key:str=None):
-        if dry_run or (history_path is None and not remote and (runner is not None or not Path('/srv/ease').is_dir())): return
+        if dry_run or (history_path is None and not remote and (runner is not None or not Path(REMOTE_APP_DIR).is_dir())): return
         rec = dict(timestamp=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), env=env, product=product,
             old_digest=previous_digest, new_digest=digest, services=services, git_tag=git_tag, migration_applied=bool(mig_cmd),
-            rollback_compatible=bool(meta.get('rollback_compatible', True)), destructive=bool(meta.get('destructive', False)),
+            rollback_compatible=rb_compat, destructive=is_destr,
             pre_deploy_backup_key=bkp_key, operator=operator or os.environ.get('USER') or getpass.getuser(), status=status)
         _append_deploy_history(rec, history_path=history_path or _DEPLOY_HISTORY_FILE, env=env, remote=remote,
-            app_host=app_host, open_ssh=open_ssh, ops_token=ops_token)
+            app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, ssh_runner=ssh_runner)
     def _rollback():
         nonlocal rolled_back
         if not previous_digest: raise RuntimeError('Healthcheck failed; cannot rollback without previous_digest.')
@@ -678,7 +708,7 @@ def deploy(product:str, digest:str, *, previous_digest:str=None, env:str='dev', 
         _run(['docker', 'compose', 'up', '-d', '--no-deps', '--force-recreate', *services], {img_var: previous_digest})
     bkp_key = None
     if mig_cmd:
-        bkp_key = _run_pre_deploy_backup(product, meta, env=env, db_name=db_name, db_url=db_url, backup_bucket=backup_bucket,
+        bkp_key = _run_pre_deploy_backup(product, eff_meta, env=env, db_name=db_name, db_url=db_url, backup_bucket=backup_bucket,
             backup_key=backup_key, backup_fn=backup_fn, allow_no_backup=allow_no_backup, dry_run=dry_run)
     _run(['docker', 'pull', digest])
     if mig_cmd: _run(['docker', 'run', '--rm', '--env-file', f'./secrets/{env}/{product}-migrate.env', digest] + mig_cmd)
@@ -693,13 +723,14 @@ def deploy(product:str, digest:str, *, previous_digest:str=None, env:str='dev', 
             raise
         finally:
             if http_client is None: hc.close()
-    if not dry_run and not remote and (env_file is not None or runner is None):
-        _persist_env_var(Path(env_file) if env_file is not None else Path('.env'), img_var, digest)
+    if not dry_run and (env_file is not None or runner is None):
+        target_env = env_file if env_file is not None else (f'{deploy_dir.rstrip("/")}/.env' if remote else Path('.env'))
+        _persist_env_var(target_env, img_var, digest, remote=remote, env=env, app_host=app_host,
+            open_ssh=open_ssh, ops_token=ops_token, ssh_runner=ssh_runner)
     _record('ok', bkp_key)
     return dict(product=product, env=env, digest=digest, previous_digest=previous_digest, services=services,
-        migration_applied=bool(mig_cmd), rollback_compatible=bool(meta.get('rollback_compatible', True)),
-        destructive=bool(meta.get('destructive', False)), pre_deploy_backup_key=bkp_key,
-        dry_run=dry_run, rolled_back=rolled_back, steps=steps)
+        migration_applied=bool(mig_cmd), rollback_compatible=rb_compat, destructive=is_destr,
+        pre_deploy_backup_key=bkp_key, dry_run=dry_run, rolled_back=rolled_back, steps=steps)
 
 # %% #51ea40dc
 def deploy_history(
@@ -774,7 +805,7 @@ def rollback(
     app_host:str=None, # Explicit bastion/app host when `remote=True`
     open_ssh:bool=False, # Temporarily open `/32` SSH rule when `remote=True`
     ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN` when `open_ssh=True`
-    deploy_dir:str='/srv/ease', # Remote compose directory on `app-1`
+    deploy_dir:str=REMOTE_APP_DIR, # Remote compose directory on `app-1`
     runner=None, # Optional command runner hook for tests
     ssh_runner=None, # Optional SSH runner hook for remote history reads
     http_client=None, # Optional `httpx.Client` for tests
@@ -795,7 +826,8 @@ def rollback(
     if not health_url and workspace and meta.get('hostname'):
         health_url = f"https://{_env_host(meta['hostname'], env)}{meta.get('health_path', '/health/ready')}"
     img_var, services, steps = _image_env_var(product), [product, *workers], []
-    eff_runner = _compose_runner(env, remote=remote, app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, deploy_dir=deploy_dir, runner=runner)
+    eff_runner = _compose_runner(env, remote=remote, app_host=app_host, open_ssh=open_ssh, ops_token=ops_token,
+        deploy_dir=deploy_dir, runner=runner, ssh_runner=ssh_runner)
     _run_deploy_cmd(['docker', 'compose', 'up', '-d', '--wait', '--no-deps', '--force-recreate', *services],
         {img_var: target}, steps, dry_run=dry_run, runner=eff_runner)
     if (health_url or rsc_url) and not dry_run:
@@ -808,8 +840,10 @@ def rollback(
                     json=dict(product_id=product, revision=target, ready=True, access='enabled', runtime='running'), headers=hdrs).raise_for_status()
         finally:
             if http_client is None: hc.close()
-    if not dry_run and not remote and (env_file is not None or runner is None):
-        _persist_env_var(Path(env_file) if env_file is not None else Path('.env'), img_var, target)
+    if not dry_run and (env_file is not None or runner is None):
+        target_env = env_file if env_file is not None else (f'{deploy_dir.rstrip("/")}/.env' if remote else Path('.env'))
+        _persist_env_var(target_env, img_var, target, remote=remote, env=env, app_host=app_host,
+            open_ssh=open_ssh, ops_token=ops_token, ssh_runner=ssh_runner)
     if not dry_run and (history_path is not None or remote):
         rec = dict(timestamp=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), env=env, product=product,
             old_digest=current, new_digest=target, services=services, git_tag=None, migration_applied=False,
@@ -832,7 +866,7 @@ def maintenance(
     app_host:str=None, # Explicit bastion/app host when `remote=True`
     open_ssh:bool=False, # Temporarily open `/32` SSH rule when `remote=True`
     ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN` when `open_ssh=True`
-    deploy_dir:str='/srv/ease', # Remote directory for maintenance marker files
+    deploy_dir:str=REMOTE_APP_DIR, # Remote directory for maintenance marker files
     http_client=None, # Optional `httpx.Client` for tests
     runner=None, # Optional SSH runner hook for tests
     dry_run:bool=False, # Return planned maintenance toggle without side effects
@@ -874,7 +908,7 @@ def restart_service(
     app_host:str=None, # Explicit bastion/app host when `remote=True`
     open_ssh:bool=False, # Temporarily open `/32` SSH rule when `remote=True`
     ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN` when `open_ssh=True`
-    deploy_dir:str='/srv/ease', # Remote compose directory on `app-1`
+    deploy_dir:str=REMOTE_APP_DIR, # Remote compose directory on `app-1`
     runner=None, # Optional command runner hook for tests
     http_client=None, # Optional `httpx.Client` for tests
     dry_run:bool=False, # Return restart plan without executing

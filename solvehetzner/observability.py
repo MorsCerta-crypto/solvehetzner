@@ -17,7 +17,7 @@ from fastcore.basics import AttrDict
 from .client import HetznerError, assert_read_only
 from .models import ResultList, md_badge, md_table, trunc
 from .redact import Redactor
-from .remote import OBS_PORTS, find_product, normalize_env, ssh_run, ssh_tunnel
+from .remote import COMPOSE_FILE, OBS_PORTS, REMOTE_APP_DIR, find_product, normalize_env, ssh_run, ssh_tunnel
 
 # %% #o0000007
 _all_ = ['METRIC_PRESETS']
@@ -53,8 +53,8 @@ def _obs_get(url:str, *, params:dict=None, headers:dict=None, auth:tuple=None, t
 def _run_node(cmd:str|list[str], *, env:str='dev', node:str='app-1', open_ssh:bool=False,
     timeout:float=30.0, check:bool=True, runner=None, **ssh_kw)->dict:
     if normalize_env(env) == 'local' and runner is None:
-        if isinstance(cmd, str) and '/srv/ease' in cmd and Path('.local-stack').is_dir():
-            cmd = cmd.replace('/srv/ease', str(Path('.local-stack').resolve()))
+        if isinstance(cmd, str) and REMOTE_APP_DIR in cmd and Path('.local-stack').is_dir():
+            cmd = cmd.replace(REMOTE_APP_DIR, str(Path('.local-stack').resolve()))
         argv = list(cmd) if isinstance(cmd, (list, tuple)) else ['sh', '-c', str(cmd)]
         cp = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
         out = dict(returncode=cp.returncode, stdout=cp.stdout, stderr=cp.stderr, env='local', node='local')
@@ -279,7 +279,7 @@ def docker_logs(
     node:str='app-1', # Target Hetzner node
     since:str='15m', # Docker `--since` duration/timestamp
     tail:int=200, # Max lines per service
-    compose_dir:str='/srv/ease', # Compose project directory on the host
+    compose_dir:str=REMOTE_APP_DIR, # Compose project directory on the host
     grep:str=None, # Optional case-insensitive regex filter
     open_ssh:bool=False, # Temporarily open `/32` SSH rule
     redact:bool=True, # Scrub PII/secrets with `Redactor`
@@ -304,7 +304,7 @@ def caddy_logs(
     since:str='1h', # Lookback duration
     tail:int=300, # Max lines to inspect
     status_filter:str='5xx', # Filter: `5xx`, `4xx`, `errors`, or `all`
-    compose_dir:str='/srv/ease', # Compose project directory on the host
+    compose_dir:str=REMOTE_APP_DIR, # Compose project directory on the host
     open_ssh:bool=False, # Temporarily open `/32` SSH rule
     runner=None, # Optional test hook passed to `ssh_run`
     **ssh_kw,
@@ -341,7 +341,7 @@ def recent_errors(
     hours:float=0.25, # Lookback window in hours (default: 15 min)
     limit:int=50, # Max error lines
     loki_url:str=None, # Direct Loki URL (else `HETZNER_LOKI_URL` / SSH tunnel)
-    compose_dir:str='/srv/ease', # Compose dir for Docker fallback
+    compose_dir:str=REMOTE_APP_DIR, # Compose dir for Docker fallback
     open_ssh:bool=False, # Temporarily open `/32` SSH rule
     http_client:httpx.Client=None, # Optional pre-configured httpx.Client
     runner=None, # Optional test hook for Docker fallback
@@ -399,7 +399,7 @@ def container_status(
     *, env:str='dev', # Target environment (`dev`, `prod`, or `local`)
     node:str='app-1', # Target Hetzner node
     product:str=None, # Optional product filter (`<product>` and `<product>-*`)
-    compose_dir:str='/srv/ease', # Compose project directory on the host
+    compose_dir:str=REMOTE_APP_DIR, # Compose project directory on the host
     open_ssh:bool=False, # Temporarily open `/32` SSH rule
     runner=None, # Optional test hook passed to `ssh_run`
     **ssh_kw,
@@ -429,7 +429,7 @@ def inspect_service(
     *, env:str='dev', # Target environment (`dev`, `prod`, or `local`)
     node:str='app-1', # Target Hetzner node
     workspace:str|Path='.', # Workspace root for `product.yaml` lookup
-    compose_dir:str='/srv/ease', # Compose project directory on the host
+    compose_dir:str=REMOTE_APP_DIR, # Compose project directory on the host
     open_ssh:bool=False, # Temporarily open `/32` SSH rule
     runner=None, # Optional test hook passed to `ssh_run`
     **ssh_kw,
@@ -462,16 +462,16 @@ def inspect_diff_config(
     *, env:str='dev', # Target environment (`dev` or `prod`)
     node:str='app-1', # Target Hetzner node
     workspace:str|Path='.', # Workspace root containing `*/ease/product.yaml`
-    compose_dir:str='/srv/ease', # Compose project directory on the host
+    compose_dir:str=REMOTE_APP_DIR, # Compose project directory on the host
     open_ssh:bool=False, # Temporarily open `/32` SSH rule
     runner=None, # Optional test hook passed to `ssh_run`
     **ssh_kw,
 )->dict:
-    "Compare live `/srv/ease/{docker-compose.yml,Caddyfile,config.alloy}` on `app-1` against `render_stack`."
+    "Compare live `/srv/ease/{compose.yaml,Caddyfile,config.alloy}` on `app-1` against `render_stack`."
     from solvehetzner.ops import render_stack
     senv = normalize_env(env)
     rendered = render_stack(workspace, env=senv)
-    expected = {'docker-compose.yml': yaml.safe_dump(rendered['compose'], sort_keys=False),
+    expected = {COMPOSE_FILE: yaml.safe_dump(rendered['compose'], sort_keys=False),
         'Caddyfile': rendered['caddyfile'], 'config.alloy': rendered['alloy']}
     files, drifted = {}, []
     for fname, exp_txt in expected.items():
@@ -546,7 +546,7 @@ def triage(
     node:str='app-1', # Primary app node to inspect
     workspace:str|Path='.', # Workspace root for `product.yaml` lookup
     hours:float=0.25, # Error log lookback window in hours (default: 15 min)
-    compose_dir:str='/srv/ease', # Compose project directory on the host
+    compose_dir:str=REMOTE_APP_DIR, # Compose project directory on the host
     open_ssh:bool=False, # Temporarily open `/32` SSH rule
     loki_url:str=None, # Optional direct Loki URL
     vm_url:str=None, # Optional direct VictoriaMetrics URL

@@ -17,7 +17,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 from .models import ResultList
 from .ops import backup_worm, decrypt_backup, restore_drill
 from .redact import default_redactor
-from .remote import find_product, normalize_env, ssh_run, ssh_tunnel
+from .remote import COMPOSE_FILE, REMOTE_APP_DIR, find_product, normalize_env, ssh_run, ssh_tunnel
 from .storage import S3_ENDPOINTS, s3_client as _make_s3_client
 
 # %% #db00007
@@ -77,10 +77,10 @@ def _exec_psql(sql:str, *, db_name:str='postgres', env:str='dev', db_url:str=Non
             input=sql, env=os.environ | dict(PGPASSWORD=pw), capture_output=True, text=True, timeout=timeout, check=False)
         if res.returncode != 0: raise RuntimeError(f'psql failed ({res.returncode}): {(res.stderr or res.stdout).strip()[:400]}')
         return res.stdout
-    if normalize_env(env) == 'local' and ssh_runner is None and Path('.local-stack/compose.yaml').is_file():
+    if normalize_env(env) == 'local' and ssh_runner is None and Path(f'.local-stack/{COMPOSE_FILE}').is_file():
         creds = json.loads(Path('.local-stack/credentials.json').read_text()) if Path('.local-stack/credentials.json').is_file() else {}
         pw = creds.get('postgres_password', '')
-        argv = ['docker', 'compose', '-f', str(Path('.local-stack/compose.yaml').resolve()), 'exec', '-T',
+        argv = ['docker', 'compose', '-f', str(Path(f'.local-stack/{COMPOSE_FILE}').resolve()), 'exec', '-T',
             '-e', f'PGPASSWORD={pw}', 'postgres', 'psql', '-U', 'postgres', '-d', db, '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1']
         res = subprocess.run(argv, input=sql, capture_output=True, text=True, timeout=timeout, check=False)
         if res.returncode != 0: raise RuntimeError(f'local psql failed ({res.returncode}): {(res.stderr or res.stdout).strip()[:400]}')
@@ -578,7 +578,7 @@ def db_restore(
     if maintenance_fn: maintenance_fn(product or db, True)
     done.append('maintenance_on')
     if stop_fn: stop_fn(svcs)
-    elif svcs: ssh_run(f"cd /srv/ease/app && docker compose stop {' '.join(shlex.quote(s) for s in svcs)}", env=senv, node='app-1', open_ssh=open_ssh, runner=ssh_runner)
+    elif svcs: ssh_run(f"cd {shlex.quote(REMOTE_APP_DIR)} && docker compose stop {' '.join(shlex.quote(s) for s in svcs)}", env=senv, node='app-1', open_ssh=open_ssh, runner=ssh_runner)
     done.append('stop_services')
     pre_bk = backup_now(db, bucket=bkt, env=senv, db_url=admin_db_url or None, key=key, reason='pre-restore',
         endpoint_url=ep, region=region, prefix=prefix, s3_client=s3, dump_fn=dump_fn, node=node, open_ssh=open_ssh, ssh_runner=ssh_runner)
@@ -593,7 +593,7 @@ def db_restore(
     _swap_databases(db, staging_db, old_db, **sql_kw)
     done.append('atomic_swap')
     if start_fn: start_fn(svcs)
-    elif svcs: ssh_run(f"cd /srv/ease/app && docker compose start {' '.join(shlex.quote(s) for s in svcs)}", env=senv, node='app-1', open_ssh=open_ssh, runner=ssh_runner)
+    elif svcs: ssh_run(f"cd {shlex.quote(REMOTE_APP_DIR)} && docker compose start {' '.join(shlex.quote(s) for s in svcs)}", env=senv, node='app-1', open_ssh=open_ssh, runner=ssh_runner)
     health_ok = bool(health_fn(product or db)) if health_fn else True
     if maintenance_fn and health_ok: maintenance_fn(product or db, False)
     done.append('start_and_verify')
@@ -756,7 +756,7 @@ def migrate_dry_run(
         open_ssh=open_ssh, s3_client=s3_client, sql_runner=sql_runner, ssh_runner=ssh_runner)
     scratch = res['staging_db']
     try:
-        ssh_run(f'cd /srv/ease/app && {shlex.join(run_cmd)}', env=senv, node='app-1', open_ssh=open_ssh, runner=ssh_runner)
+        ssh_run(f'cd {shlex.quote(REMOTE_APP_DIR)} && {shlex.join(run_cmd)}', env=senv, node='app-1', open_ssh=open_ssh, runner=ssh_runner)
         rls_issues = check_rls(scratch, env=senv, db_url=admin_db_url or None, open_ssh=open_ssh, sql_runner=sql_runner, ssh_runner=ssh_runner)
         return dict(product=product, env=senv, scratch_db=scratch, rls_issues=rls_issues, ok=not rls_issues, dry_run=False)
     finally:
@@ -786,7 +786,7 @@ def migrate_run(
     pre_bk = None
     if needs_backup:
         pre_bk = backup_fn(db) if backup_fn else backup_now(db, bucket=bucket, env=senv, reason=f'pre-migration-{product}', open_ssh=open_ssh, ssh_runner=ssh_runner)
-    ssh_run(f'cd /srv/ease/app && {shlex.join(cmd)}', env=senv, node='app-1', open_ssh=open_ssh, timeout=600, runner=ssh_runner)
+    ssh_run(f'cd {shlex.quote(REMOTE_APP_DIR)} && {shlex.join(cmd)}', env=senv, node='app-1', open_ssh=open_ssh, timeout=600, runner=ssh_runner)
     rls_issues = check_rls(db, env=senv, open_ssh=open_ssh, sql_runner=sql_runner, ssh_runner=ssh_runner)
     return dict(product=product, env=senv, db_name=db, pre_migration_backup=pre_bk, rls_issues=rls_issues, ok=not rls_issues, dry_run=False)
 
@@ -821,5 +821,5 @@ def migrate_repair(
         return dict(action=action, product=product, migration_name=migration_name, sha256=new_sha256.lower(), dry_run=False)
     cmd = ['docker', 'compose', 'run', '--rm', '--no-deps', product, 'ease-sdk', 'db', 'provision-roles', '--product', product]
     if dry_run: return dict(action=action, product=product, command=cmd, dry_run=True)
-    res = ssh_run(f'cd /srv/ease/app && {shlex.join(cmd)}', env=senv, node='app-1', open_ssh=open_ssh, runner=ssh_runner)
+    res = ssh_run(f'cd {shlex.quote(REMOTE_APP_DIR)} && {shlex.join(cmd)}', env=senv, node='app-1', open_ssh=open_ssh, runner=ssh_runner)
     return dict(action=action, product=product, stdout=res.get('stdout', ''), dry_run=False, ok=True)

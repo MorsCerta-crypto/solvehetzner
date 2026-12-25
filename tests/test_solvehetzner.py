@@ -412,6 +412,7 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert 'EASE_EMAIL_PROVIDER=smtp' in st_env and 'EASE_SMTP_HOST=mailpit' in st_env and 'EASE_SMTP_CA_FILE=/etc/ease/mailpit-ca.crt' in st_env
     assert (app_d / 'certs' / 'root.crt').is_file() and (app_d / 'secrets' / 'dev' / 'mailpit.env').is_file()
     assert not (app_d / 'mail-relay.toml').exists()
+    assert not (app_d / 'secrets' / 'dev' / 'paddle-mock.env').exists()
     assert '10.24.0.200:5432/ease_llm_relay' in (app_d / 'secrets' / 'dev' / 'ease-llm-relay-migrate.env').read_text()
     assert json.loads((app_d / 'llm-relay.json').read_text())['products']['steuer']['monthly_eur'] == 25.0
     assert 'ZITADEL_FIRSTINSTANCE_LOGINCLIENTPATPATH=/zitadel-init/login-client.pat' in (app_d / 'secrets' / 'dev' / 'zitadel.env').read_text()
@@ -463,7 +464,7 @@ def test_legal_graph_roles_and_startup(tmp_path):
     assert (app_d / 'systemd' / 'legal-graph-batch.timer').is_file() and out['env'] == 'dev'
     (ws / 'legal-doc' / 'ease' / 'product.yaml').write_text(_PRODUCT_YAML + 'uses_legal_graph: true\nlifecycle: {runtime: stopped}\n')
     paused = render_stack(ws, env='dev', include_stopped=True)['schedules']['legal-graph-batch']
-    assert paused['paused'] and 'ConditionPathExists=/srv/ease/app/.legal-graph-batch.enabled' in paused['timer'] and 'OnCalendar=\n' in paused['timer']
+    assert paused['paused'] and 'ConditionPathExists=/srv/ease/.legal-graph-batch.enabled' in paused['timer'] and 'OnCalendar=\n' in paused['timer']
     # Second consumer (`steuer` with uses_legal_graph) keeps batch active even while `legal` is stopped
     (ws / 'steuerberater-platform' / 'ease').mkdir(parents=True)
     (ws / 'steuerberater-platform' / 'ease' / 'product.yaml').write_text(
@@ -710,3 +711,44 @@ async def test_incident_guards_restore_rollback_and_cli_dispatch(tmp_path):
     with pytest.raises(ValueError, match='db kill requires --pid'): await run_cli('db', subop='kill', env='prod')
     hist_out = json.loads(await run_cli('deploy', subop='history', env='prod', as_json=True, history_path=str(hist)))
     assert len(hist_out) == 3
+
+
+def test_phase1_upgrade_hardening(tmp_path):
+    import shlex, subprocess, sys
+    from solvehetzner.cloud import create_snapshot
+    from solvehetzner.observability import inspect_diff_config
+    from solvehetzner.ops import deploy, rollback
+    from solvehetzner.remote import COMPOSE_FILE, REMOTE_APP_DIR
+    d1, d2 = 'ghcr.io/morscerta-crypto/steuer@sha256:' + '1' * 64, 'ghcr.io/morscerta-crypto/steuer@sha256:' + '2' * 64
+    env_f = tmp_path / '.env'
+    env_f.write_text('KEEP=1\nEASE_IMAGE_STEUER=old\n')
+    env_f.chmod(0o600)
+    def _ssh(argv, inp, to):
+        cmd = argv[-1]
+        if 'python3 -c' in cmd: subprocess.run([sys.executable, *shlex.split(cmd)[1:]], check=True)
+        if cmd.startswith('cat '):
+            rec = dict(env='prod', product='steuer', old_digest=d1, new_digest=d2, rollback_compatible=True, destructive=False, status='ok')
+            return dict(returncode=0, stdout=json.dumps(rec) + '\n', stderr='')
+        return dict(returncode=0, stdout='', stderr='')
+    deploy('steuer', d2, previous_digest=d1, env='prod', remote=True, app_host='1.2.3.4', env_file=env_f, ssh_runner=_ssh)
+    assert f'EASE_IMAGE_STEUER={d2}' in env_f.read_text() and 'KEEP=1' in env_f.read_text() and (env_f.stat().st_mode & 0o777) == 0o600
+    rollback('steuer', env='prod', remote=True, app_host='1.2.3.4', env_file=env_f, ssh_runner=_ssh)
+    assert f'EASE_IMAGE_STEUER={d1}' in env_f.read_text()
+    kw = dict(env='prod', migration_cmd=['migrate'], worker_services=['steuer-w'], rollback_compatible=False, destructive=True, runner=lambda c, e: None)
+    with pytest.raises(RuntimeError, match='backup'): deploy('steuer', d2, **kw)
+    dep = deploy('steuer', d2, backup_fn=lambda db: dict(key='k1'), **kw)
+    assert dep['services'] == ['steuer', 'steuer-w'] and dep['destructive'] and not dep['rollback_compatible']
+    ws, seen = tmp_path / 'ws', []
+    (ws / 'steuer' / 'ease').mkdir(parents=True)
+    (ws / 'steuer' / 'ease' / 'product.yaml').write_text(_STEUER_YAML)
+    diff_res = inspect_diff_config(env='dev', workspace=ws, runner=lambda a, i, t: (seen.append(a[-1]), dict(returncode=1, stdout='', stderr=''))[1])
+    assert COMPOSE_FILE in diff_res['files'] and 'docker-compose.yml' not in diff_res['files'] and any(f'{REMOTE_APP_DIR}/{COMPOSE_FILE}' in p for p in seen)
+    api = 'https://api.hetzner.cloud/v1'
+    with respx.mock(assert_all_called=False) as rs:
+        for sid, role, vols, iid in ((10, 'db', [99], 501), (11, 'app', [], 502)):
+            rs.get(f'{api}/servers/{sid}').mock(return_value=httpx.Response(200, json=dict(server=dict(id=sid, labels=dict(role=role), volumes=vols))))
+            rs.post(f'{api}/servers/{sid}/actions/create_image').mock(return_value=httpx.Response(201, json=dict(image=dict(id=iid), action=dict(id=sid, status='success'))))
+            rs.get(f'{api}/actions/{sid}').mock(return_value=httpx.Response(200, json=dict(action=dict(id=sid, status='success'))))
+        with pytest.raises(RuntimeError, match='backup now'): create_snapshot(10, 'pre-upgrade', ops_token='tok')
+        assert create_snapshot(10, 'root-only', ops_token='tok', allow_unbacked_volumes=True)['image_id'] == 501
+        assert create_snapshot(11, 'app-snap', ops_token='tok')['image_id'] == 502

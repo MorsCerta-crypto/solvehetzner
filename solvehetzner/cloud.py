@@ -217,10 +217,16 @@ async def drift(api, workspace:str='.')->ResultList:
     return _rl(rows, [('Kind', 'kind'), ('Name', 'name'), ('Status', 'status')], 'Workspace vs Hetzner Drift')
 
 # %% #21847e0a
-def create_snapshot(server_id:int, description:str, *, ops_token:str=None, http_client=None, dry_run:bool=False)->dict:
+def create_snapshot(server_id:int, description:str, *, ops_token:str=None, http_client=None,
+    allow_unbacked_volumes:bool=False, dry_run:bool=False)->dict:
     "Create a Hetzner server snapshot (mutating op; requires HCLOUD_OPS_TOKEN)."
     if dry_run: return dict(server_id=server_id, description=description, status='DRY_RUN', dry_run=True)
     with HetznerClient(ops_token=ops_token, http_client=http_client) as hc:
+        if not allow_unbacked_volumes:
+            srv = (hc.request('GET', f'/servers/{server_id}', allow_404=True) or {}).get('server') or {}
+            vols, role = list(srv.get('volumes') or []), (srv.get('labels') or {}).get('role', '')
+            if vols or role == 'db':
+                raise RuntimeError(f"Refusing snapshot for server {server_id} (role={role or 'unknown'}, volumes={vols}): excludes volumes; use `backup now` or allow_unbacked_volumes=True.")
         res = hc.request('POST', f'/servers/{server_id}/actions/create_image', json=dict(description=description, type='snapshot'))
         act_id = (res.get('action') or {}).get('id')
         if act_id: hc.wait_action(act_id)
