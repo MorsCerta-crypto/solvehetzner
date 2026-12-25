@@ -39,6 +39,7 @@ def _top(fn, name:str=None):
 
 servers, networks, firewalls = _top(_cloud.list_servers, 'servers'), _top(_cloud.list_networks, 'networks'), _top(_cloud.list_firewalls, 'firewalls')
 volumes, load_balancers, server_metrics = _top(_cloud.list_volumes, 'volumes'), _top(_cloud.list_load_balancers, 'load_balancers'), _top(_cloud.server_metrics)
+snapshots, firewall_audit = _top(_cloud.list_snapshots, 'snapshots'), _top(_cloud.firewall_audit, 'firewall_audit')
 logs, errors, trace = _top(_cloud.query_logs, 'logs'), _top(_cloud.error_logs, 'errors'), _top(_cloud.trace_logs, 'trace')
 zones, rrsets, dns_drift_check = _top(_dns.list_zones, 'zones'), _top(_dns.list_rrsets, 'rrsets'), _top(_dns.dns_drift_check)
 buckets = _top(_storage.list_buckets, 'buckets')
@@ -50,7 +51,7 @@ privacy_audit = _top(_privacy.privacy_audit, 'privacy_audit')
 __all__ = ['HetznerApi', 'HetznerClient', 'HetznerAuth', 'HetznerError', 'ReadOnlyViolation', 'EndpointGroup',
     'assert_read_only', 'is_de_location', 'DE_LOCATIONS', 'ENDPOINTS', 'S3_ENDPOINTS',
     'Redactor', 'default_redactor', 'redact', 'init', 'client',
-    'servers', 'networks', 'firewalls', 'volumes', 'load_balancers', 'server_metrics',
+    'servers', 'networks', 'firewalls', 'volumes', 'load_balancers', 'server_metrics', 'snapshots', 'firewall_audit',
     'zones', 'rrsets', 'dns_drift_check', 'buckets', 'verify_bucket_worm', 'bucket_usage',
     'logs', 'errors', 'trace', 'monthly_estimate', 'cost_breakdown', 'cost_guard',
     'health', 'doctor', 'drift', 'audit_project', 'privacy_audit', 'kanzlei_report',

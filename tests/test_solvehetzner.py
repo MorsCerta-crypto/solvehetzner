@@ -572,3 +572,140 @@ def test_paddle_mock_server():
     finally:
         srv.shutdown()
         srv.server_close()
+
+@pytest.mark.asyncio
+async def test_remote_ephemeral_ssh_and_cli_forwarding(tmp_path):
+    from solvehetzner.remote import cleanup_ephemeral_ssh_rules, ephemeral_ssh_access, find_product, ssh_run
+
+    base_rule = dict(direction='in', protocol='tcp', port='443', source_ips=['0.0.0.0/0'], description='https')
+    state = dict(rules=[base_rule])
+
+    def _fw_get(req): return httpx.Response(200, json=dict(firewalls=[dict(id=77, name='ease-prod-app-fw', rules=list(state['rules']))]))
+    def _fw_set(req):
+        state['rules'] = json.loads(req.content)['rules']
+        return httpx.Response(201, json=dict(actions=[dict(id=1, status='success')]))
+
+    with respx.mock(assert_all_called=False) as rs:
+        rs.get(f"{ENDPOINTS['cloud']}/firewalls").mock(side_effect=_fw_get)
+        rs.post(f"{ENDPOINTS['cloud']}/firewalls/77/actions/set_rules").mock(side_effect=_fw_set)
+        with pytest.raises(RuntimeError, match='boom'):
+            with ephemeral_ssh_access('prod', ip='198.51.100.42', desc='solvehetzner-ssh-test', ops_token='ops-tok') as info:
+                assert info['opened'] is True and info['cidr'] == '198.51.100.42/32'
+                assert any(r.get('description') == 'solvehetzner-ssh-test' for r in state['rules'])
+                raise RuntimeError('boom')
+        assert state['rules'] == [base_rule]
+
+        state['rules'].append(dict(direction='in', protocol='tcp', port='22', source_ips=['198.51.100.5/32'], description='gha-deploy-old'))
+        dry = cleanup_ephemeral_ssh_rules('prod', ops_token='ops-tok', dry_run=True)
+        assert dry['stale_count'] == 1 and dry['cleaned'] is False and len(state['rules']) == 2
+        cleaned = cleanup_ephemeral_ssh_rules('prod', ops_token='ops-tok')
+        assert cleaned['stale_count'] == 1 and cleaned['cleaned'] is True and state['rules'] == [base_rule]
+
+    seen_argv = []
+    out = ssh_run(['pg_isready'], env='prod', node='db-1', app_host='203.0.113.10',
+        runner=lambda argv, inp, to: (seen_argv.append(argv), dict(returncode=0, stdout='accepting connections', stderr=''))[1])
+    assert out['node'] == 'db-1' and '-J' in seen_argv[0] and 'easeops@203.0.113.10' in seen_argv[0]
+
+    ws = tmp_path / 'ws'
+    (ws / 'steuer' / 'ease').mkdir(parents=True)
+    (ws / 'steuer' / 'ease' / 'product.yaml').write_text(_STEUER_YAML + 'migrations:\n  rollback_compatible: false\n  destructive: true\nsecrets:\n  DATABASE_URL: required\n')
+    prod_meta = find_product('steuer', ws)
+    assert prod_meta['db_name'] == 'ease_steuer' and prod_meta['rollback_compatible'] is False and prod_meta['destructive'] is True
+    assert prod_meta['worker_services'] == ['steuer-encrypted-documents']
+
+    with respx.mock(assert_all_called=False) as rs:
+        _mock_hetzner_inventory(rs)
+        loki_rt = rs.get('https://loki.ease-ai.de/loki/api/v1/query_range').mock(return_value=httpx.Response(200, json=dict(
+            data=dict(result=[dict(stream=dict(product='steuer', level='error'), values=[['1700000000000000000', 'boom']])]))))
+        met_rt = rs.get(f"{ENDPOINTS['cloud']}/servers/1/metrics").mock(return_value=httpx.Response(200, json=dict(metrics=dict(time_series=dict(cpu=[])))))
+        async with HetznerApi(env='prod', token='read-tok', loki_url='https://loki.ease-ai.de') as api:
+            err_json = json.loads(await run_cli('logs', subop='errors', product='steuer', hours=2, limit=5, as_json=True, api=api))
+            assert len(err_json) == 1 and loki_rt.called and 'limit=5' in str(loki_rt.calls[0].request.url)
+            met_json = json.loads(await run_cli('compute', subop='metrics', server_id=1, metric_type='cpu', hours=3, as_json=True, api=api))
+            assert 'time_series' in met_json and met_rt.called and 'type=cpu' in str(met_rt.calls[0].request.url)
+            with pytest.raises(ValueError, match='requires --server-id'): await run_cli('compute', subop='metrics', api=api)
+
+
+@pytest.mark.asyncio
+async def test_incident_guards_restore_rollback_and_cli_dispatch(tmp_path):
+    from solvehetzner import skill
+    from solvehetzner.db import db_restore
+    from solvehetzner.infra import docker_prune, secrets_check
+    from solvehetzner.observability import bugsink_issues, recent_errors
+    from solvehetzner.ops import deploy, deploy_history, rollback
+
+    for forbidden in ('deploy', 'rollback', 'db_kill', 'db_restore', 'db_pitr', 'migrate_run',
+        'server_reboot', 'volume_resize', 'ephemeral_ssh_access'):
+        assert forbidden not in skill.__all__ and not hasattr(skill, forbidden)
+
+    with respx.mock(assert_all_called=False) as rs:
+        rs.get('http://obs:8000/api/canonical/0/issues/').mock(return_value=httpx.Response(200, json=dict(
+            results=[dict(id='iss-1', title='Crash for max@kanzlei.de IBAN DE89370400440532013000', level='error', count=3)])))
+        issues = bugsink_issues(env='prod', url='http://obs:8000', token='tok')
+        assert len(issues) == 1 and 'max@kanzlei.de' not in issues[0]['title'] and 'DE89' not in issues[0]['title']
+
+        rs.get('http://obs:3100/loki/api/v1/query_range').mock(side_effect=httpx.ConnectError('obs-1 down'))
+        fb = recent_errors(env='prod', product='steuer', loki_url='http://obs:3100',
+            runner=lambda argv, inp, to: dict(returncode=0, stdout='2026-12-25 ERROR failed for a@b.de\n', stderr=''))
+        assert fb['source'] == 'docker_fallback' and len(fb['logs']) == 1 and 'a@b.de' not in fb['logs'][0]['message']
+
+    key_b64, s3 = base64.urlsafe_b64encode(os.urandom(32)).decode('ascii'), _FakeS3()
+    bkp = backup_worm('ease_steuer', 'ease-worm-nbg1', env='prod', key=key_b64, s3_client=s3, dump_fn=lambda _: b'PGDMP-v1')
+    with pytest.raises(ValueError, match='confirm=True'):
+        db_restore('ease_steuer', env='prod', bucket='ease-worm-nbg1', key=key_b64, s3_client=s3)
+    with pytest.raises(ValueError, match='replay_fn'):
+        db_restore('ease_steuer', env='prod', bucket='ease-worm-nbg1', key=key_b64, s3_client=s3, confirm=True)
+
+    events = []
+    def _sql(sql, db='postgres'):
+        events.append(('sql', db, sql.strip().splitlines()[0][:40]))
+        if 'pg_database_size' in sql: return [{'size': 1024}]
+        if 'ease_schema_migrations' in sql: return [{'name': '001_init.sql'}]
+        if 'rowsecurity' in sql: return []
+        return []
+    def _ssh(argv, inp, to):
+        cmd = ' '.join(argv)
+        if 'df -PB1' in cmd: return dict(returncode=0, stdout='Filesystem 1B-blocks Used Available Use% Mounted\n/dev/vda 100000 1000 99000 1% /\n', stderr='')
+        return dict(returncode=0, stdout='', stderr='')
+    hooks = dict(maintenance_fn=lambda t, on: events.append(('maint', on)), stop_fn=lambda svcs: events.append(('stop',)),
+        start_fn=lambda svcs: events.append(('start',)), health_fn=lambda t: (events.append(('health',)), True)[1],
+        dump_fn=lambda db: (events.append(('pre_backup', db)), b'PGDMP-pre')[1],
+        restore_fn=lambda db, data: events.append(('restore', db)), replay_fn=lambda db: (events.append(('replay', db)), True)[1])
+    res = db_restore('ease_steuer', env='prod', bucket='ease-worm-nbg1', from_backup=bkp['key'], key=key_b64,
+        confirm=True, s3_client=s3, sql_runner=_sql, ssh_runner=_ssh, **hooks)
+    assert res['status'] == 'PASS' and res['old_db'].startswith('ease_steuer_old_')
+    tags = [e[0] for e in events if e[0] != 'sql']
+    assert tags == ['maint', 'stop', 'pre_backup', 'restore', 'replay', 'start', 'health', 'maint']
+    assert events[0] == ('maint', True) and events[-1] == ('maint', False)
+
+    ws = tmp_path / 'ws'
+    (ws / 'steuer' / 'ease').mkdir(parents=True)
+    (ws / 'steuer' / 'ease' / 'product.yaml').write_text(_STEUER_YAML + 'migrations:\n  rollback_compatible: false\n  destructive: true\nsecrets:\n  DATABASE_URL: required\n')
+    d1, d2 = 'ghcr.io/morscerta-crypto/steuer@sha256:' + '1' * 64, 'ghcr.io/morscerta-crypto/steuer@sha256:' + '2' * 64
+    hist, env_f, calls = tmp_path / 'deploy-history.jsonl', tmp_path / '.env', []
+    with respx.mock(assert_all_called=False) as rs:
+        rs.get('https://steuer.ease-ai.de/health/ready').mock(return_value=httpx.Response(200))
+        with pytest.raises(RuntimeError, match='backup'):
+            deploy('steuer', d1, env='prod', workspace=ws, migration_cmd=['migrate'], env_file=env_f, history_path=hist,
+                runner=lambda c, e: calls.append(c))
+        deploy('steuer', d1, env='prod', workspace=ws, env_file=env_f, history_path=hist, allow_no_backup=True, runner=lambda c, e: calls.append(c))
+        deploy('steuer', d2, env='prod', workspace=ws, migration_cmd=['migrate'], env_file=env_f, history_path=hist,
+            backup_fn=lambda db: dict(key='pg-worm/pre.enc'), runner=lambda c, e: calls.append(c))
+        assert any('steuer-encrypted-documents' in c for c in calls)
+        assert len(deploy_history(env='prod', product='steuer', history_path=hist)) == 2
+        with pytest.raises(RuntimeError, match='pg-worm/pre.enc'):
+            rollback('steuer', env='prod', workspace=ws, history_path=hist, env_file=env_f, runner=lambda c, e: calls.append(c))
+        rb = rollback('steuer', env='prod', workspace=ws, history_path=hist, env_file=env_f, force_image_only=True,
+            runner=lambda c, e: calls.append(c))
+        assert rb['to_digest'] == d1 and rb['from_digest'] == d2
+
+    sc = secrets_check(env='prod', product='steuer', workspace=ws,
+        runner=lambda argv, inp, to: dict(returncode=0, stdout='DATABASE_URL=0\n', stderr=''))
+    assert sc['status'] == 'FAIL' and 'DATABASE_URL' in sc['products'][0]['empty']
+    pr = docker_prune(env='prod', keep_last=1, history_path=str(hist), dry_run=True,
+        runner=lambda argv, inp, to: dict(returncode=0, stdout=f'id1 {d1}\nid2 {d2}\n', stderr=''))
+    assert pr['dry_run'] is True
+
+    with pytest.raises(ValueError, match='db kill requires --pid'): await run_cli('db', subop='kill', env='prod')
+    hist_out = json.loads(await run_cli('deploy', subop='history', env='prod', as_json=True, history_path=str(hist)))
+    assert len(hist_out) == 3

@@ -6,7 +6,7 @@
 __all__ = ['ALIASES', 'run_cli', 'main']
 
 # %% #8d65e7d1
-import asyncio, json
+import asyncio, importlib, inspect, json
 from fastcore.script import call_parse
 from .client import HetznerApi
 from .models import ResultList
@@ -18,8 +18,10 @@ _all_ = ['ALIASES']
 # %% #f9ec6c4f
 ALIASES = dict(health='platform.health', doctor='platform.doctor', drift='platform.drift', privacy='privacy.audit',
     servers='compute.servers', networks='compute.networks', firewalls='compute.firewalls', volumes='compute.volumes',
-    lbs='compute.load_balancers', zones='dns.zones', buckets='storage.buckets', logs='logs.query', errs='logs.errors',
-    trace='logs.trace', costs='costs.breakdown', cost_guard='costs.cost_guard')
+    lbs='compute.load_balancers', server_metrics='compute.metrics', snapshots='compute.snapshots', **{'firewall-audit': 'compute.firewall_audit'},
+    firewall_audit='compute.firewall_audit', zones='dns.zones', rrsets='dns.rrsets', dns_drift='dns.drift',
+    buckets='storage.buckets', usage='storage.usage', worm='storage.verify_worm',
+    logs='logs.query', errs='logs.errors', trace='logs.trace', costs='costs.breakdown', cost_guard='costs.cost_guard')
 
 # %% #dfaf176d
 def _to_jsonable(obj):
@@ -34,30 +36,126 @@ def _format(res, as_json:bool=False)->str:
     if hasattr(res, '_repr_markdown_'): return res._repr_markdown_()
     return json.dumps(_to_jsonable(res), indent=2, default=str) if isinstance(res, dict) else str(res)
 
+# %% #272da025
+_DISPATCH_SPEC = r"""triage observability:triage
+metrics.live observability:live_metrics
+metrics.query observability:query_metrics
+metrics.range observability:query_metrics_range
+metrics.bugsink observability:bugsink_issues
+metrics.uptime observability:uptime_status
+bugsink.issues observability:bugsink_issues
+bugsink.event observability:bugsink_event
+uptime observability:uptime_status
+logs.live observability:docker_logs
+logs.caddy observability:caddy_logs
+logs.recent observability:recent_errors
+inspect.containers observability:container_status
+inspect.service observability:inspect_service
+inspect.diff-config observability:inspect_diff_config
+db.status db:db_status
+db.activity db:db_activity
+db.locks db:db_locks
+db.slow-queries db:db_slow_queries
+db.bloat db:db_bloat
+db.rls db:check_rls
+db.cancel db:db_cancel
+db.kill db:db_kill
+db.kill-idle db:db_kill_idle
+db.vacuum db:db_vacuum
+db.psql db:db_psql
+db.restore db:db_restore
+db.pitr db:db_pitr
+db.cleanup-old db:db_cleanup_old
+backup.list db:backup_list
+backup.now db:backup_now
+backup.verify db:backup_verify
+migrate.status db:migrate_status
+migrate.check db:migrate_check
+migrate.dry-run db:migrate_dry_run
+migrate.run db:migrate_run
+migrate.repair db:migrate_repair
+deploy.history ops:deploy_history
+deploy.rollback ops:rollback
+ops.maintenance ops:maintenance
+ops.restart ops:restart_service
+infra.tls-check infra:tls_check
+infra.caddy-reload infra:caddy_reload
+infra.auth-check infra:auth_check
+infra.secrets-check infra:secrets_check
+infra.disk infra:disk_status
+infra.docker-prune infra:docker_prune
+infra.server-reboot cloud:server_reboot
+infra.server-rescue cloud:server_rescue
+infra.volume-resize cloud:volume_resize
+infra.firewall-clean-ssh remote:cleanup_ephemeral_ssh_rules
+drill.alert infra:drill_alert
+drill.restore infra:drill_restore"""
+
+_DISPATCH = {(tuple(k.split('.', 1)) if '.' in k else (k, None)): v for k, v in (ln.split() for ln in _DISPATCH_SPEC.splitlines())}
+
+def _run_dispatch(op:str, subop:str|None, as_json:bool, params:dict)->str|None:
+    spec = _DISPATCH.get((op, subop))
+    if not spec: return None
+    mod_name, fn_name = spec.split(':', 1)
+    fn = getattr(importlib.import_module(f'solvehetzner.{mod_name}'), fn_name)
+    mapped = {('promql' if k == 'query' and op == 'metrics' else k): v for k, v in params.items() if v is not None}
+    res = fn(**_bind_op_kwargs(fn, f'{op} {subop}' if subop else op, mapped))
+    return _format(res, as_json=as_json)
+
 # %% #8dffb422
-def _run_gated_op(op:str, *, env:str=None, zone:str=None, sub:str=None, ipv4:str=None, bucket:str=None,
-    region:str='fsn1', object_lock:bool=False, retention_days:int=None, dist_dir:str='.dists',
-    db_name:str='ease_core', dry_run:bool=False)->str|None:
+_GATED_OPS = ('ensure-wildcard', 'bucket-init', 'publish-wheel', 'backup-worm', 'restore-drill',
+    'deploy', 'create-snapshot', 'render-stack', 'render-obs-stack', 'fw-clean-ssh')
+
+def _run_gated_op(op:str, **kw)->str|None:
+    env, product, zone, bucket = kw.get('env'), kw.get('product'), kw.get('zone'), kw.get('bucket')
+    region, dry_run = kw.get('region') or 'fsn1', bool(kw.get('dry_run'))
+    db_name = kw.get('db_name') or 'ease_core'
     if op == 'ensure-wildcard':
         from solvehetzner.dns import ensure_wildcard
+        sub, ipv4 = kw.get('sub'), kw.get('ipv4')
         if not (zone and sub and ipv4): raise ValueError('ensure-wildcard requires --zone, --sub, and --ipv4')
         return _format(ensure_wildcard(zone, sub, ipv4, dry_run=dry_run), as_json=True)
     if op == 'bucket-init':
         from solvehetzner.storage import ensure_bucket
         if not bucket: raise ValueError('bucket-init requires --bucket')
-        return _format(ensure_bucket(bucket, region=region, versioning=True, object_lock=object_lock, retention_days=retention_days), as_json=True)
+        return _format(ensure_bucket(bucket, region=region or 'fsn1', versioning=True, object_lock=bool(kw.get('object_lock')),
+            retention_days=kw.get('retention_days')), as_json=True)
     if op == 'publish-wheel':
         from solvehetzner.ops import publish_wheel
         if not bucket: raise ValueError('publish-wheel requires --bucket')
-        return _format(publish_wheel(dist_dir, bucket, region=region), as_json=True)
+        return _format(publish_wheel(kw.get('dist_dir') or '.dists', bucket, region=region), as_json=True)
     if op == 'backup-worm':
         from solvehetzner.ops import backup_worm
         if not bucket: raise ValueError('backup-worm requires --bucket')
-        return _format(backup_worm(db_name, bucket, env=env or 'prod', region=region or 'nbg1', dry_run=dry_run), as_json=True)
+        return _format(backup_worm(db_name, bucket, env=env or 'prod', region=kw.get('region') or 'nbg1', dry_run=dry_run), as_json=True)
     if op == 'restore-drill':
         from solvehetzner.ops import restore_drill
         if not bucket: raise ValueError('restore-drill requires --bucket')
-        return _format(restore_drill(db_name, bucket, env=env or 'prod', region=region or 'nbg1', dry_run=dry_run), as_json=True)
+        return _format(restore_drill(db_name, bucket, env=env or 'prod', region=kw.get('region') or 'nbg1',
+            s3_key=kw.get('s3_key'), admin_db_url=kw.get('admin_db_url'), dry_run=dry_run), as_json=True)
+    if op == 'deploy':
+        from solvehetzner.ops import deploy
+        digest = kw.get('digest')
+        if not (product and digest): raise ValueError('deploy requires --product and --digest')
+        return _format(deploy(product, digest, previous_digest=kw.get('previous_digest'), env=env or 'dev',
+            health_url=kw.get('health_url'), dry_run=dry_run), as_json=True)
+    if op in ('create-snapshot', 'infra-snapshot'):
+        from solvehetzner.cloud import create_snapshot
+        if not kw.get('server_id'): raise ValueError(f'{op} requires --server-id')
+        desc = kw.get('description') or f'solvehetzner-{env or "prod"}'
+        return _format(create_snapshot(kw['server_id'], description=desc, dry_run=dry_run), as_json=True)
+    if op == 'render-stack':
+        from solvehetzner.ops import render_stack
+        res = render_stack(kw.get('workspace') or '.', env=env or 'dev')
+        return _format(dict(env=env or 'dev', services=sorted((res.get('compose') or {}).get('services', {}))), as_json=True)
+    if op == 'render-obs-stack':
+        from solvehetzner.ops import render_obs_stack
+        res = render_obs_stack(kw.get('workspace') or '.', env=env or 'prod')
+        return _format(dict(env=env or 'prod', services=sorted((res.get('compose') or {}).get('services', {})),
+            uptime_checks=len(res.get('uptime_checks') or [])), as_json=True)
+    if op == 'fw-clean-ssh':
+        from solvehetzner.remote import cleanup_ephemeral_ssh_rules
+        return _format(cleanup_ephemeral_ssh_rules(env=env or 'dev', firewall_name=kw.get('firewall_name'), dry_run=dry_run), as_json=True)
     return None
 
 # %% #db3d9825
@@ -67,7 +165,9 @@ def _help_text(client:HetznerApi)->str:
         lines.append(f'[{gname}] {grp.__doc__}')
         lines.extend(f'  {gname}.{oname}' for oname in sorted(grp._ops))
     lines.append('\nAliases: ' + ', '.join(sorted(ALIASES)))
-    lines.append('Gated ops: ensure-wildcard, bucket-init, publish-wheel, backup-worm, restore-drill')
+    lines.append('Gated ops: ' + ', '.join(_GATED_OPS))
+    cmds = sorted(f'{o} {s}' if s else o for o, s in _DISPATCH)
+    lines.append('Incident & DB commands: ' + ', '.join(cmds))
     return '\n'.join(lines)
 
 # %% #35cb1188
@@ -82,42 +182,108 @@ def _resolve_op(client:HetznerApi, op:str):
     return grp._ops[oname]
 
 # %% #ae766be3
-async def run_cli(op:str, env:str=None, product:str=None, as_json:bool=False, no_redact:bool=False,
+def _bind_op_kwargs(fn, op_name:str, params:dict)->dict:
+    sig = inspect.signature(fn)
+    bound = {}
+    for name, p in sig.parameters.items():
+        val = params.get(name)
+        if val is not None:
+            if name in ('health_urls', 'worm_buckets', 'presets') and isinstance(val, str):
+                val = [x.strip() for x in val.split(',') if x.strip()]
+            bound[name] = val
+        elif p.default is inspect.Parameter.empty and p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            raise ValueError(f"{op_name} requires --{name.replace('_', '-')}")
+    return bound
+
+# %% #ae766be4
+async def run_cli(op:str, subop:str=None, env:str=None, product:str=None, as_json:bool=False, no_redact:bool=False,
     api:HetznerApi=None, zone:str=None, **ops_kw)->str:
     "Execute a solvehetzner CLI operation (read-only by default; explicit ops subcommands require ops tokens/S3 creds)."
-    if (gated := _run_gated_op(op, env=env, zone=zone, **ops_kw)) is not None: return gated
+    call_params = dict(ops_kw, env=env, product=product, zone=zone)
+    if no_redact: call_params['redact'] = False
+    if (dispatched := _run_dispatch(op, subop, as_json=as_json, params=call_params)) is not None: return dispatched
+    gated_key = f'{op}-{subop}' if subop else op
+    if (gated := _run_gated_op(gated_key, env=env, product=product, zone=zone, **ops_kw)) is not None: return gated
+    if (op, subop) in (('infra', 'snapshots'), ('infra', 'firewall-audit')): full_op = f'compute.{subop.replace("-", "_")}'
+    else: full_op = f'{op}.{subop}' if subop else op
     client = api or HetznerApi(env=env, product=product, redact=not no_redact)
     try:
-        if op in ('list-ops', 'ops', 'help'): return _help_text(client)
-        if op == 'kanzlei': return kanzlei_report(await client.privacy.audit(env=env), env=env)
-        if op == 'rrsets':
-            if not zone: raise ValueError('rrsets requires --zone')
-            return _format(await client.dns.rrsets(zone), as_json=as_json)
-        resolved = _resolve_op(client, op)
-        return resolved if isinstance(resolved, str) else _format(await resolved(), as_json=as_json)
+        if full_op in ('list-ops', 'ops', 'help'): return _help_text(client)
+        if full_op == 'kanzlei': return kanzlei_report(await client.privacy.audit(env=env), env=env)
+        resolved = _resolve_op(client, full_op)
+        if isinstance(resolved, str): return resolved
+        return _format(await resolved(**_bind_op_kwargs(resolved, full_op, call_params)), as_json=as_json)
     finally:
         if api is None: await client.aclose()
 
 # %% #d7681ca2
-@call_parse
+@call_parse(pos=['op', 'subop'])
 def main(
-    op:str='list-ops', # Operation (`health`, `doctor`, `privacy`, `kanzlei`, `servers`, `zones`, `rrsets`, `costs`, `drift`, `list-ops`, or gated ops)
+    op:str='list-ops', # Operation or group (`triage`, `metrics`, `logs`, `inspect`, `db`, `backup`, `migrate`, `deploy`, `ops`, `infra`, `drill`, `health`, `doctor`, `privacy`, `costs`, `list-ops`)
+    subop:str=None, # Optional subcommand when `op` is a group (e.g. `db locks`, `migrate status`, `deploy rollback`, `infra tls-check`)
     env:str=None, # Target environment (`local`, `dev`, or `prod`)
     product:str=None, # Optional product filter (`steuer`, `immowert`, `legal`, ...)
     as_json:bool=False, # Emit JSON instead of Markdown
     no_redact:bool=False, # Disable PII redaction (secure local use only)
-    zone:str=None, # DNS zone name/ID (for `rrsets`, `ensure-wildcard`)
-    sub:str=None, # Wildcard subdomain prefix (for `ensure-wildcard`, e.g. `*.local`)
-    ipv4:str=None, # Target IPv4 address (for `ensure-wildcard`)
-    bucket:str=None, # S3 bucket name (for `bucket-init`, `publish-wheel`, `backup-worm`, `restore-drill`)
-    region:str='fsn1', # Hetzner Object Storage region (`fsn1` or `nbg1`)
+    query:str=None, # LogQL or PromQL query string
+    request_id:str=None, # X-Request-Id for `logs.trace`
+    hours:float=None, # Lookback window in hours (logs, metrics, triage)
+    limit:int=None, # Maximum rows/log lines to return
+    server_id:int=None, # Hetzner server ID (`compute.metrics`, `create-snapshot`, `server-reboot`, `server-rescue`)
+    volume_id:int=None, # Hetzner volume ID (`infra volume-resize`)
+    size_gb:int=None, # Target volume size in GB (`infra volume-resize`)
+    metric_type:str=None, # Hetzner server metric type (`cpu`, `disk`, `network`)
+    health_urls:str=None, # Comma-separated health URLs (`platform.health`, `platform.doctor`)
+    worm_buckets:str=None, # Comma-separated WORM bucket names (`platform.doctor`)
+    limit_eur:float=None, # Monthly EUR budget cap (`costs.cost_guard`)
+    zone:str=None, # DNS zone name/ID (`rrsets`, `ensure-wildcard`)
+    sub:str=None, # Wildcard subdomain prefix (`ensure-wildcard`, e.g. `*.local`)
+    ipv4:str=None, # Target IPv4 address (`ensure-wildcard`)
+    bucket:str=None, # S3 bucket name (`bucket-init`, `publish-wheel`, `backup-worm`, `restore-drill`, `backup`, `db restore`)
+    region:str=None, # Hetzner Object Storage region (`fsn1` or `nbg1`; defaults per command)
     object_lock:bool=False, # Enable S3 Object Lock at bucket creation time (`bucket-init`)
     retention_days:int=None, # Default COMPLIANCE retention days (`bucket-init`)
     dist_dir:str='.dists', # Wheel directory (`publish-wheel`)
-    db_name:str='ease_core', # Database name (`backup-worm`, `restore-drill`)
+    db_name:str=None, # Database name (`db`, `backup`, `migrate`, `restore-drill`)
+    admin_db_url:str=None, # PostgreSQL admin URL (`restore-drill`, `db restore`, `migrate dry-run`)
+    s3_key:str=None, # Explicit S3 object key (`restore-drill`, `backup verify`)
+    from_backup:str=None, # Backup S3 key or `latest` (`db restore`)
+    target_time:str=None, # ISO-8601 UTC timestamp (`db pitr`)
+    old_db_name:str=None, # Previous DB name (`db cleanup-old`)
+    pid:int=None, # PostgreSQL backend PID (`db cancel`, `db kill`)
+    table:str=None, # Target table (`db vacuum`)
+    action:str=None, # Repair action (`migrate repair`: `unlock`, `fix-checksum`, `provision-roles`)
+    migration_name:str=None, # Migration filename (`migrate repair --action fix-checksum`)
+    new_sha256:str=None, # Expected SHA-256 (`migrate repair --action fix-checksum`)
+    service:str=None, # Docker Compose service (`logs live`)
+    issue_id:str=None, # Bugsink issue ID (`bugsink event`)
+    since:str=None, # Log lookback (`logs live`, `logs caddy`, e.g. `15m`)
+    tail:int=None, # Log tail line count (`logs live`, `logs caddy`)
+    grep:str=None, # Substring filter (`logs live`)
+    status_filter:str=None, # Caddy status filter (`5xx`, `4xx`, `errors`, `all`)
+    digest:str=None, # `@sha256:` image digest (`deploy`, `migrate dry-run`, `migrate run`)
+    previous_digest:str=None, # Previous `@sha256:` image digest for rollback (`deploy`)
+    to_digest:str=None, # Explicit rollback target digest (`deploy rollback`)
+    health_url:str=None, # Post-deploy health URL (`deploy`, `deploy rollback`, `ops restart`)
+    description:str=None, # Snapshot description (`create-snapshot`)
+    message:str=None, # Maintenance or drill alert message
+    reason:str=None, # Backup reason label (`backup now`)
+    node:str=None, # Target node (`app-1`, `app-2`, `db-1`, `obs-1`)
+    workspace:str='.', # Workspace root containing `*/ease/product.yaml`
+    firewall_name:str=None, # Explicit Hetzner firewall name (`fw-clean-ssh`)
+    ntfy_url:str=None, # Explicit ntfy webhook URL (`drill alert`)
+    keep_last:int=None, # Digests to keep per product (`infra docker-prune`)
+    open_ssh:bool=False, # Auto-open ephemeral `/32` SSH rule on `ease-<env>-app-fw`
+    to_scratch:bool=False, # Preview restore into scratch DB (`db restore`)
+    force_image_only:bool=False, # Override schema guard (`deploy rollback`)
+    workers_only:bool=False, # Restart only worker services (`ops restart`)
+    enabled:bool=True, # Toggle flag (`ops maintenance`, `infra server-rescue`)
+    hard:bool=False, # Hard power-reset (`infra server-reboot`)
+    resize_fs:bool=False, # Run online `resize2fs` after volume resize
+    validate_only:bool=False, # Validate Caddyfile without reloading
+    confirm:bool=False, # Explicit confirmation for destructive DB/restore/repair ops
     dry_run:bool=False, # Dry-run mutating ops without executing changes
 ):
-    "Privacy-safe Hetzner Cloud inspection and gated ops CLI."
-    print(asyncio.run(run_cli(op, env=env, product=product, as_json=as_json, no_redact=no_redact, zone=zone, sub=sub,
-        ipv4=ipv4, bucket=bucket, region=region, object_lock=object_lock, retention_days=retention_days,
-        dist_dir=dist_dir, db_name=db_name, dry_run=dry_run)))
+    "Privacy-safe Hetzner Cloud inspection, incident triage, DB recovery, and gated ops CLI."
+    kw = {k: v for k, v in locals().items() if k != 'op'}
+    print(asyncio.run(run_cli(op, **kw)))

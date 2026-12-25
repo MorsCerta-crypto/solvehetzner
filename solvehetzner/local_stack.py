@@ -959,7 +959,7 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
 def _docker_pg_helpers(compose_file:Path, pg_password:str):
     base = ['docker', 'compose', '-f', str(compose_file), 'exec', '-T', '-e', f'PGPASSWORD={pg_password}', 'postgres']
     def _dump(db_url:str)->bytes:
-        db = db_url.rsplit('/', 1)[-1]
+        db = db_url.rsplit('/', 1)[-1].split('?', 1)[0]
         return subprocess.run(base + ['pg_dump', '--format=custom', '--no-owner', '--no-acl', '-U', 'postgres', db], check=True, capture_output=True).stdout
     def _restore(scratch_db:str, raw:bytes):
         subprocess.run(base + ['psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', f'CREATE DATABASE "{scratch_db}"'], check=True, capture_output=True)

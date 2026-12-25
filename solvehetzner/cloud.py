@@ -4,7 +4,8 @@
 
 # %% auto #0
 __all__ = ['GROUPS', 'list_servers', 'list_networks', 'list_firewalls', 'list_volumes', 'list_load_balancers', 'server_metrics',
-           'query_logs', 'error_logs', 'trace_logs', 'health', 'doctor', 'drift', 'create_snapshot']
+           'list_snapshots', 'firewall_audit', 'query_logs', 'error_logs', 'trace_logs', 'health', 'doctor', 'drift',
+           'create_snapshot', 'server_reboot', 'server_rescue', 'volume_resize']
 
 # %% #788e5732
 import asyncio
@@ -91,6 +92,42 @@ async def server_metrics(api, server_id:int, *, metric_type:str='cpu', hours:flo
         params=dict(type=metric_type, start=start.isoformat().replace('+00:00', 'Z'), end=end.isoformat().replace('+00:00', 'Z')),
         allow_404=True)
     return data.get('metrics') or data
+
+# %% #5c4aa8ab
+async def list_snapshots(api)->ResultList:
+    "List Hetzner Cloud server snapshots with size, status, creation time, and source server."
+    items = await api.get_all('/images', 'images', params=dict(type='snapshot'), allow_404=True)
+    rows = [dict(id=i.get('id', ''), description=i.get('description', ''), status=i.get('status', ''),
+        size_gb=round(float(i.get('image_size') or 0.0), 2), created=i.get('created', ''),
+        bound_to=i.get('bound_to'), labels=dict(i.get('labels') or {})) for i in items]
+    return _rl(rows, [('ID', 'id'), ('Description', 'description'), ('Size GB', 'size_gb'), ('Status', 'status'), ('Created', 'created')],
+        'Hetzner Server Snapshots')
+
+# %% #939ecdda
+async def firewall_audit(
+    api,
+    *, env:str=None, # Optional env filter (`dev` or `prod` -> `ease-<env>-*`)
+    prefixes:tuple[str,...]=('solvehetzner-ssh-', 'gha-deploy-'), # Ephemeral SSH rule prefixes to flag
+)->dict:
+    "Audit Hetzner firewalls for leftover ephemeral SSH rules, public SSH (port 22), and unexpected public ports."
+    fws = await list_firewalls(api)
+    prefix_filter = f'ease-{env}-' if env else ''
+    stale, pub_ssh, unexpected, checked = [], [], [], 0
+    for fw in fws:
+        name = str(fw.get('name') or '')
+        if prefix_filter and not name.startswith(prefix_filter): continue
+        checked += 1
+        for r in fw.get('inbound_rules') or []:
+            desc, port, srcs = str(r.get('description') or ''), str(r.get('port') or 'any'), list(r.get('source_ips') or [])
+            is_pub = any(s in ('0.0.0.0/0', '::/0') for s in srcs)
+            row = dict(firewall=name, description=desc, port=port, source_ips=srcs)
+            if any(desc.startswith(p) for p in prefixes): stale.append(row)
+            if is_pub and port in ('22', 'any'): pub_ssh.append(row)
+            elif is_pub and port not in ('80', '443'): unexpected.append(row)
+    status = 'FAIL' if pub_ssh else ('WARN' if stale or unexpected else 'PASS')
+    return dict(env=env or 'all', status=status, firewalls_checked=checked,
+        stale_ssh_rules=stale, public_ssh_rules=pub_ssh, unexpected_public_ports=unexpected)
+
 
 # %% #1e1bc481
 async def query_logs(api, query:str=None, product:str=None, hours:float=1, limit:int=100)->ResultList:
@@ -190,9 +227,77 @@ def create_snapshot(server_id:int, description:str, *, ops_token:str=None, http_
         img = res.get('image') or {}
         return dict(server_id=server_id, image_id=img.get('id'), description=description, status='PASS', dry_run=False)
 
+# %% #8c59d546
+def server_reboot(
+    server_id:int, # Hetzner Cloud server ID
+    *, hard:bool=False, # Use hard power reset instead of graceful ACPI reboot
+    ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN`
+    http_client=None, # Optional pre-configured `httpx.Client`
+    dry_run:bool=False, # Preview without calling Hetzner API
+)->dict:
+    "Reboot (or hard-reset) a Hetzner Cloud server (mutating op; requires HCLOUD_OPS_TOKEN)."
+    action = 'reset' if hard else 'reboot'
+    if dry_run: return dict(server_id=server_id, action=action, status='DRY_RUN', dry_run=True)
+    with HetznerClient(ops_token=ops_token, http_client=http_client) as hc:
+        res = hc.request('POST', f'/servers/{server_id}/actions/{action}')
+        act_id = (res.get('action') or {}).get('id')
+        if act_id: hc.wait_action(act_id)
+        return dict(server_id=server_id, action=action, action_id=act_id, status='PASS', dry_run=False)
+
+# %% #e728c84d
+def server_rescue(
+    server_id:int, # Hetzner Cloud server ID
+    *, enable:bool=True, # Enable (`True`) or disable (`False`) Hetzner Linux rescue system
+    ssh_keys:list[int]=None, # Optional Hetzner SSH key IDs authorized in rescue mode
+    ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN`
+    http_client=None, # Optional pre-configured `httpx.Client`
+    dry_run:bool=False, # Preview without calling Hetzner API
+)->dict:
+    "Enable or disable Hetzner Rescue System on a server (mutating op; requires HCLOUD_OPS_TOKEN)."
+    ep = 'enable_rescue' if enable else 'disable_rescue'
+    payload = dict(type='linux64', ssh_keys=list(ssh_keys)) if enable and ssh_keys else (dict(type='linux64') if enable else None)
+    if dry_run: return dict(server_id=server_id, enable=enable, action=ep, status='DRY_RUN', dry_run=True)
+    with HetznerClient(ops_token=ops_token, http_client=http_client) as hc:
+        res = hc.request('POST', f'/servers/{server_id}/actions/{ep}', json=payload)
+        act_id = (res.get('action') or {}).get('id')
+        if act_id: hc.wait_action(act_id)
+        out = dict(server_id=server_id, enable=enable, action=ep, action_id=act_id, status='PASS', dry_run=False)
+        if res.get('root_password'): out['root_password'] = res['root_password']
+        return out
+
+# %% #f8ea29cc
+def volume_resize(
+    volume_id:int, # Hetzner Cloud volume ID
+    size_gb:int, # New target size in GB (must be larger than current size)
+    *, env:str=None, # Target env when `resize_fs=True` (`dev` or `prod`)
+    node:str='db-1', # Node hosting the mounted volume when `resize_fs=True`
+    mount_device:str=None, # Block device path (defaults to `/dev/disk/by-id/scsi-0HC_Volume_<id>`)
+    resize_fs:bool=False, # Also run `sudo resize2fs <device>` online over SSH
+    open_ssh:bool=False, # Temporarily open `/32` SSH rule via `ephemeral_ssh_access`
+    ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN`
+    http_client=None, # Optional pre-configured `httpx.Client`
+    ssh_runner=None, # Optional `ssh_run` test hook
+    dry_run:bool=False, # Preview without mutating Hetzner volume or filesystem
+)->dict:
+    "Resize a Hetzner Cloud volume and optionally grow its ext4 filesystem online via SSH."
+    dev = mount_device or f'/dev/disk/by-id/scsi-0HC_Volume_{volume_id}'
+    if dry_run: return dict(volume_id=volume_id, size_gb=int(size_gb), resize_fs=resize_fs, device=dev, status='DRY_RUN', dry_run=True)
+    with HetznerClient(ops_token=ops_token, http_client=http_client) as hc:
+        res = hc.request('POST', f'/volumes/{volume_id}/actions/resize', json=dict(size=int(size_gb)))
+        act_id = (res.get('action') or {}).get('id')
+        if act_id: hc.wait_action(act_id)
+    fs_out = None
+    if resize_fs:
+        if not env: raise ValueError('env= is required when resize_fs=True')
+        from solvehetzner.remote import ssh_run
+        fs_out = ssh_run(['sudo', 'resize2fs', dev], env=env, node=node, open_ssh=open_ssh, ops_token=ops_token, runner=ssh_runner)
+    return dict(volume_id=volume_id, size_gb=int(size_gb), action_id=act_id, resize_fs=resize_fs,
+        device=dev, fs_resized=bool(fs_out), status='PASS', dry_run=False)
+
 # %% #21ce302d
-_COMPUTE_OPS = dict(servers=list_servers, networks=list_networks, firewalls=list_firewalls,
-    volumes=list_volumes, load_balancers=list_load_balancers, metrics=server_metrics)
+_COMPUTE_OPS = dict(servers=list_servers, networks=list_networks, firewalls=list_firewalls, volumes=list_volumes,
+    load_balancers=list_load_balancers, metrics=server_metrics, snapshots=list_snapshots, firewall_audit=firewall_audit)
+
 
 # %% #e1c80412
 GROUPS = [('compute', 'Inspect Hetzner Cloud servers, networks, firewalls, volumes, LBs, and metrics.', _COMPUTE_OPS),
