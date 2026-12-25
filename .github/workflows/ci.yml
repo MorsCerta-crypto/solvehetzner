@@ -28,5 +28,7 @@ jobs:
           enable-cache: true
       - name: Install dependencies
         run: uv sync --extra ops --extra dev
-      - name: Run tests
-        run: uv run pytest -q
+      - name: Run Fastship tests
+        run: uv run ship-test
+      - name: Build Fastship documentation
+        run: uv run ship-docs --strict

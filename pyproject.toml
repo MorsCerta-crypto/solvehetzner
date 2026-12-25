@@ -19,7 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 ops = ["boto3>=1.34", "cryptography>=43"]
-dev = ["fastship", "pytest>=8", "pytest-asyncio>=0.24", "respx>=0.21", "fastaistyle", "pyskills", "solvehetzner[ops]"]
+dev = ["fastship", "ipython", "pytest>=8", "pytest-asyncio>=0.24", "respx>=0.21", "fastaistyle", "pyskills", "solvehetzner[ops]"]
 
 [project.urls]
 Homepage = "https://github.com/MorsCerta-crypto/solvehetzner"
@@ -31,6 +31,9 @@ solvehetzner-local = "solvehetzner.local_stack:main"
 
 [project.entry-points.pyskills]
 solvehetzner = "solvehetzner.skill"
+
+[project.entry-points.fastship]
+solvehetzner = "solvehetzner._modidx:d"
 
 [tool.setuptools.dynamic]
 version = { attr = "solvehetzner.__version__" }
@@ -45,8 +48,11 @@ asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.chkstyle]
-skip_paths = [".venv", "build", "dist", "_docs"]
+skip_paths = [".venv", "build", "dist", "_docs", "solvehetzner/_modidx.py"]
+ignore = ["long-implementation-run"]
 
 [tool.fastship]
 branch = "main"
 release = "tag"
+toc = true
+toc-depth = 2
