@@ -498,13 +498,14 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert 'EASE_EMAIL_INGRESS_SECRET=' in prod_cw
     assert not (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'mailpit.env').exists() and prod_out['env'] == 'prod'
     db_comp = (db_d / 'compose.yaml').read_text()
-    assert 'image: ease-postgres:17' in db_comp and 'build:' in db_comp and 'archive_mode=on' in db_comp and 'pgvector' not in db_comp
+    assert 'image: ease-postgres:17' in db_comp and 'network: host' in db_comp and 'network_mode: host' in db_comp and 'ports:' not in db_comp
+    assert 'archive_mode=on' in db_comp and 'pgvector' not in db_comp
     assert 'FROM postgres:17@sha256:' in (db_d / 'Dockerfile').read_text() and 'pgbackrest' in (db_d / 'Dockerfile').read_text()
     assert 'docker compose up -d --build --wait postgres' in (db_d / 'bootstrap-db.sh').read_text()
     assert './pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro' in db_comp and './pgbackrest.env' in db_comp
     assert 'repo1-s3-bucket=ease-dev-pgbackrest' in (db_d / 'pgbackrest.conf').read_text()
     assert 'PGBACKREST_REPO1_S3_KEY=ak' in (db_d / 'pgbackrest.env').read_text() and (db_d / 'systemd' / 'ease-pgbackrest-backup.timer').is_file()
-    assert '10.24.0.200:5432:5432' in db_comp and 'CREATE ROLE "steuer_privacy"' in (db_d / 'init-db.sql').read_text()
+    assert 'listen_addresses=10.24.0.200,127.0.0.1' in db_comp and 'CREATE ROLE "steuer_privacy"' in (db_d / 'init-db.sql').read_text()
 
 
 def test_legal_graph_roles_and_startup(tmp_path):
@@ -923,7 +924,8 @@ def test_phase2_upgrade_hardening(tmp_path):
     assert 'ease-ai.de, www.ease-ai.de {\n  reverse_proxy website:8000 {\n    header_up Host dev.ease-ai.de\n  }\n}' in dev_cf
     db_sync = sync_stack(ws, env='prod', role='db', node='db-steuer', app_host='1.2.3.4', runner=lambda a, i, t: dict(returncode=1, stdout='', stderr=''))
     assert db_sync['results']['db-steuer']['drifted'] == [COMPOSE_FILE, 'Dockerfile', 'pgbackrest.conf']
-    assert '10.24.0.201:5432:5432' in db_sync['results']['db-steuer']['files'][COMPOSE_FILE]['diff']
+    assert 'listen_addresses=10.24.0.201,127.0.0.1' in db_sync['results']['db-steuer']['files'][COMPOSE_FILE]['diff']
+    assert 'network_mode: host' in db_sync['results']['db-steuer']['files'][COMPOSE_FILE]['diff']
     assert 'FROM postgres:17@sha256:' in db_sync['results']['db-steuer']['files']['Dockerfile']['diff']
     assert 'repo1-path=/pgbackrest/db-steuer' in db_sync['results']['db-steuer']['files']['pgbackrest.conf']['diff']
     db_dir = tmp_path / 'srv_db'
