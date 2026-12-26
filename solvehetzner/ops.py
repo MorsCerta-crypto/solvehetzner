@@ -192,12 +192,15 @@ def _render_db_compose(db_host:str='10.24.0.200', *, pitr:bool=True)->dict:
     vols = ['${PG_DATA_DIR:-/var/lib/postgresql/pgdata}:/var/lib/postgresql/data']
     env_files = ['./postgres.env']
     svc = dict(image='ease-postgres:17' if pitr else STACK_IMAGES['postgres'], restart='unless-stopped',
-        env_file=env_files, ports=[f'{db_host}:5432:5432'], volumes=vols, healthcheck=pg_hc)
+        env_file=env_files, volumes=vols, healthcheck=pg_hc)
     if pitr:
-        svc['build'] = '.'
+        svc['build'] = dict(context='.', network='host')
+        svc['network_mode'] = 'host'
         env_files.append('./pgbackrest.env')
         vols.append('./pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro')
-        svc['command'] = ['postgres', '-c', 'archive_mode=on', '-c', 'archive_command=pgbackrest --stanza=main archive-push %p']
+        svc['command'] = ['postgres', '-c', f'listen_addresses={db_host},127.0.0.1',
+            '-c', 'archive_mode=on', '-c', 'archive_command=pgbackrest --stanza=main archive-push %p']
+    else: svc['ports'] = [f'{db_host}:5432:5432']
     return dict(services=dict(postgres=svc))
 
 # %% #8137b222
