@@ -18,7 +18,7 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 import yaml
 from fastcore.script import call_parse
-from .ops import (_DEV_MAILPIT_CA_PATH, _env_host, _render_db_compose, backup_worm,
+from .ops import (_DEV_MAILPIT_CA_PATH, _env_host, _render_db_compose, _render_pgbackrest_conf, backup_worm,
     discover_products, normalize_pkg, render_stack, restore_drill_local)
 from .remote import COMPOSE_FILE
 
@@ -971,7 +971,49 @@ sudo mkdir -p "$pg_dir" && sudo chmod 700 "$pg_dir"
 printf 'PG_DATA_DIR=%s\n' "$pg_dir" > .env && chmod 600 .env
 docker compose up -d --wait postgres
 docker compose exec -T postgres psql -U postgres -v ON_ERROR_STOP=1 < init-db.sql
+if [ -f pgbackrest.conf ] && [ -s pgbackrest.env ]; then
+  docker compose exec -T -u postgres postgres pgbackrest --stanza=main stanza-create
+  docker compose exec -T -u postgres postgres pgbackrest --stanza=main check
+  docker compose exec -T -u postgres postgres pgbackrest --stanza=main --type=full backup
+fi
 """
+
+_PGBACKREST_SERVICE = r"""[Unit]
+Description=EASE PostgreSQL pgBackRest backup (full on Sunday, diff Mon-Sat)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/ease/postgres
+ExecStart=/bin/sh -c 't=diff; [ "$(date -u +%u)" = "7" ] && t=full; exec /usr/bin/docker compose exec -T -u postgres postgres pgbackrest --stanza=main --type="$t" backup'
+"""
+
+_PGBACKREST_TIMER = r"""[Unit]
+Description=Daily EASE PostgreSQL pgBackRest backup
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
+def _write_db_bundle(db_dir:Path, products:list[dict], creds:dict, *, env:str, db_host:str, ak:str, sk:str):
+    (db_dir / COMPOSE_FILE).write_text(yaml.safe_dump(_render_db_compose(db_host), sort_keys=False))
+    (db_dir / 'pgbackrest.conf').write_text(_render_pgbackrest_conf(env))
+    _write_env(db_dir / 'postgres.env', dict(POSTGRES_USER='postgres', POSTGRES_PASSWORD=creds['postgres_password']))
+    _write_env(db_dir / 'pgbackrest.env', dict(PGBACKREST_REPO1_S3_KEY=ak, PGBACKREST_REPO1_S3_KEY_SECRET=sk,
+        PGBACKREST_REPO1_CIPHER_PASS=creds['backup_key']))
+    _write_env(db_dir / 'backup.env', dict(DATABASE_URL=_pg_url('postgres', creds['postgres_password'], 'ease_core', host=db_host),
+        HETZNER_WORM_S3_ENDPOINT='https://nbg1.your-objectstorage.com', HETZNER_S3_ACCESS_KEY=ak, HETZNER_S3_SECRET_KEY=sk,
+        EASE_BACKUP_ENCRYPTION_KEY=creds['backup_key'], EASE_WORM_BUCKET=f'ease-{env}-worm-backups'))
+    (db_dir / 'init-db.sql').write_text(render_init_db_sql(products, creds))
+    sdir = db_dir / 'systemd'
+    sdir.mkdir(exist_ok=True)
+    (sdir / 'ease-pgbackrest-backup.service').write_text(_PGBACKREST_SERVICE)
+    (sdir / 'ease-pgbackrest-backup.timer').write_text(_PGBACKREST_TIMER)
 
 # %% #43f75914
 _APP_BOOTSTRAP_SH = r"""#!/usr/bin/env bash
@@ -1038,13 +1080,7 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
         (sdir / f'{name}.timer').write_text(sched['timer'])
     for p in products: _product_env_files(env_dir, p, creds, domain, 'live', env=env, db_host=db_host, s3_access_key=ak,
         s3_secret_key=sk, owner_issuer=owner_issuer, owner_subject=owner_subject, surface=surface, sites_ip=sites_ip, sites_cname=sites_cname)
-    db_compose = _render_db_compose(db_host)
-    (db_dir / COMPOSE_FILE).write_text(yaml.safe_dump(db_compose, sort_keys=False))
-    _write_env(db_dir / 'postgres.env', dict(POSTGRES_USER='postgres', POSTGRES_PASSWORD=creds['postgres_password']))
-    _write_env(db_dir / 'backup.env', dict(DATABASE_URL=_pg_url('postgres', creds['postgres_password'], 'ease_core', host=db_host),
-        HETZNER_WORM_S3_ENDPOINT='https://nbg1.your-objectstorage.com', HETZNER_S3_ACCESS_KEY=ak, HETZNER_S3_SECRET_KEY=sk,
-        EASE_BACKUP_ENCRYPTION_KEY=creds['backup_key'], EASE_WORM_BUCKET=f'ease-{env}-worm-backups'))
-    (db_dir / 'init-db.sql').write_text(render_init_db_sql(products, creds))
+    _write_db_bundle(db_dir, products, creds, env=env, db_host=db_host, ak=ak, sk=sk)
     return dict(env=env, out_dir=str(root), app_dir=str(app_dir), db_dir=str(db_dir), products=[p['id'] for p in products])
 
 # %% #ddf22ba3

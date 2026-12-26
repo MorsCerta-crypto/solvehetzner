@@ -27,6 +27,7 @@ _DIGEST_RE = re.compile(r'@sha256:[0-9a-f]{64}$')
 ZITADEL_PAIR_REVISION = '1b27e35f3973b17da0ce04e6bbef114264401837'
 
 STACK_IMAGES = dict(postgres='postgres:17@sha256:2c8b5bd9fc09bfde001dd6a6f7cd19294a20be098d555b64c945a1de8a233a49',
+    postgres_pitr='ghcr.io/morscerta-crypto/ease-postgres:17@sha256:d2b02de072ccd3330072733340252ec0d10e1aa78c3fab8cae6a2b1a5f17fa15',
     zitadel='ghcr.io/zitadel/zitadel@sha256:51439038cac3dfeaf866581875ef38152538cc9068f66eed8066581f303cb228',
     zitadel_login='ghcr.io/zitadel/zitadel-login@sha256:a2a4cf615afddd950d775678c3dcde034f627ffecbfe325f8c9659972703e209',
     caddy='caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0',
@@ -41,7 +42,7 @@ STACK_IMAGES = dict(postgres='postgres:17@sha256:2c8b5bd9fc09bfde001dd6a6f7cd192
     mailpit='axllent/mailpit@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721',
     seaweedfs='chrislusf/seaweedfs:4.48', greenmail='greenmail/standalone:2.1.3')
 
-_REMOTE_IMAGE_KEYS = ('postgres', 'zitadel', 'zitadel_login', 'caddy', 'clamav', 'python',
+_REMOTE_IMAGE_KEYS = ('postgres', 'postgres_pitr', 'zitadel', 'zitadel_login', 'caddy', 'clamav', 'python',
     'alloy', 'loki', 'grafana', 'victoriametrics', 'bugsink', 'uptime_kuma', 'mailpit')
 
 def check_stack_images(
@@ -62,12 +63,42 @@ def check_stack_images(
                 pg_tf = m.group(1)
                 if not STACK_IMAGES['postgres'].startswith(f'postgres:{pg_tf}'):
                     issues.append(f"postgres mismatch: STACK_IMAGES={STACK_IMAGES['postgres']} vs variables.tf={pg_tf}")
+                if f':{pg_tf}@' not in STACK_IMAGES['postgres_pitr']:
+                    issues.append(f"postgres_pitr mismatch: STACK_IMAGES={STACK_IMAGES['postgres_pitr']} vs variables.tf={pg_tf}")
     return dict(ok=not issues, issues=issues, zitadel_revision=ZITADEL_PAIR_REVISION, postgres_tf_version=pg_tf, images=dict(STACK_IMAGES))
 
-def _render_db_compose(db_host:str='10.24.0.200')->dict:
+def _render_pgbackrest_conf(env:str='dev', *, bucket:str=None, region:str='nbg1', stanza:str='main', node:str='db-1')->str:
+    senv = normalize_env(env)
+    bkt = bucket or f'ease-{senv}-pgbackrest'
+    rpath = '/pgbackrest' if node in (None, '', 'db', 'db-1') else f'/pgbackrest/{node}'
+    return f'''[global]
+repo1-type=s3
+repo1-path={rpath}
+repo1-s3-endpoint={region}.your-objectstorage.com
+repo1-s3-region={region}
+repo1-s3-bucket={bkt}
+repo1-s3-uri-style=path
+repo1-cipher-type=aes-256-cbc
+repo1-retention-full=4
+repo1-retention-diff=7
+process-max=2
+start-fast=y
+
+[{stanza}]
+pg1-path=/var/lib/postgresql/data
+'''
+
+def _render_db_compose(db_host:str='10.24.0.200', *, pitr:bool=True)->dict:
     pg_hc = dict(test=['CMD-SHELL', 'pg_isready -U postgres'], interval='3s', timeout='3s', retries=40)
-    return dict(services=dict(postgres=dict(image=STACK_IMAGES['postgres'], restart='unless-stopped', env_file=['./postgres.env'],
-        ports=[f'{db_host}:5432:5432'], volumes=['${PG_DATA_DIR:-/var/lib/postgresql/pgdata}:/var/lib/postgresql/data'], healthcheck=pg_hc)))
+    vols = ['${PG_DATA_DIR:-/var/lib/postgresql/pgdata}:/var/lib/postgresql/data']
+    env_files = ['./postgres.env']
+    svc = dict(image=STACK_IMAGES['postgres_pitr' if pitr else 'postgres'], restart='unless-stopped',
+        env_file=env_files, ports=[f'{db_host}:5432:5432'], volumes=vols, healthcheck=pg_hc)
+    if pitr:
+        env_files.append('./pgbackrest.env')
+        vols.append('./pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro')
+        svc['command'] = ['postgres', '-c', 'archive_mode=on', '-c', 'archive_command=pgbackrest --stanza=main archive-push %p']
+    return dict(services=dict(postgres=svc))
 
 _DEPLOY_HISTORY_FILE = f'{REMOTE_APP_DIR}/deploy-history.jsonl'
 
@@ -1032,7 +1063,7 @@ elif mode == 'restore':
 '''
 
 def _stack_files_for_role(workspace:str|Path, env:str, role:str, *, db_host:str='10.24.0.200', bind_ip:str='10.24.0.250',
-    include_stopped:bool=None, image_overrides:dict=None)->tuple[str, dict]:
+    node:str='db-1', include_stopped:bool=None, image_overrides:dict=None)->tuple[str, dict]:
     if role == 'app':
         r = render_stack(workspace, env=env, include_stopped=include_stopped, image_overrides=image_overrides)
         return REMOTE_APP_DIR, {COMPOSE_FILE: yaml.safe_dump(r['compose'], sort_keys=False), 'Caddyfile': r['caddyfile'], 'config.alloy': r['alloy']}
@@ -1042,7 +1073,8 @@ def _stack_files_for_role(workspace:str|Path, env:str, role:str, *, db_host:str=
             'config.alloy.app': r['app_alloy'], 'config.alloy.db': r['db_alloy']}
         files.update({f'grafana/provisioning/{k}': v for k, v in (r.get('grafana') or {}).items()})
         return REMOTE_OBS_DIR, files
-    if role == 'db': return REMOTE_DB_DIR, {COMPOSE_FILE: yaml.safe_dump(_render_db_compose(db_host), sort_keys=False)}
+    if role == 'db': return REMOTE_DB_DIR, {COMPOSE_FILE: yaml.safe_dump(_render_db_compose(db_host), sort_keys=False),
+        'pgbackrest.conf': _render_pgbackrest_conf(env, node=node)}
     raise ValueError(f"role must be 'app', 'obs', or 'db', got {role!r}")
 
 _SYNC_UP_SH = r'''running=$(docker compose --profile all ps --services --status running 2>/dev/null)
@@ -1108,7 +1140,7 @@ def sync_stack(
         for nd in tgt:
             if role == 'db':
                 db_ip = resolve_host(senv, nd, app_host=app_host, auto_ip=False).get('private_ip') or '10.24.0.200'
-                _, expected = _stack_files_for_role(workspace, senv, 'db', db_host=db_ip)
+                _, expected = _stack_files_for_role(workspace, senv, 'db', db_host=db_ip, node=nd)
             else: expected = base_expected
             ssh_kw = dict(env=senv, node=nd, app_host=app_host, open_ssh=False, ops_token=ops_token, runner=runner)
             files, drifted = {}, []

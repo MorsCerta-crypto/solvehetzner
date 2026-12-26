@@ -498,7 +498,10 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert 'EASE_EMAIL_INGRESS_SECRET=' in prod_cw
     assert not (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'mailpit.env').exists() and prod_out['env'] == 'prod'
     db_comp = (db_d / 'compose.yaml').read_text()
-    assert 'image: postgres:17' in db_comp and 'pgvector' not in db_comp
+    assert 'ease-postgres:17@sha256:' in db_comp and 'archive_mode=on' in db_comp and 'pgvector' not in db_comp
+    assert './pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro' in db_comp and './pgbackrest.env' in db_comp
+    assert 'repo1-s3-bucket=ease-dev-pgbackrest' in (db_d / 'pgbackrest.conf').read_text()
+    assert 'PGBACKREST_REPO1_S3_KEY=ak' in (db_d / 'pgbackrest.env').read_text() and (db_d / 'systemd' / 'ease-pgbackrest-backup.timer').is_file()
     assert '10.24.0.200:5432:5432' in db_comp and 'CREATE ROLE "steuer_privacy"' in (db_d / 'init-db.sql').read_text()
 
 
@@ -917,7 +920,9 @@ def test_phase2_upgrade_hardening(tmp_path):
     dev_cf = render_stack(ws, env='dev')['caddyfile']
     assert 'ease-ai.de, www.ease-ai.de {\n  reverse_proxy website:8000 {\n    header_up Host dev.ease-ai.de\n  }\n}' in dev_cf
     db_sync = sync_stack(ws, env='prod', role='db', node='db-steuer', app_host='1.2.3.4', runner=lambda a, i, t: dict(returncode=1, stdout='', stderr=''))
-    assert db_sync['results']['db-steuer']['drifted'] == [COMPOSE_FILE] and '10.24.0.201:5432:5432' in db_sync['results']['db-steuer']['files'][COMPOSE_FILE]['diff']
+    assert db_sync['results']['db-steuer']['drifted'] == [COMPOSE_FILE, 'pgbackrest.conf']
+    assert '10.24.0.201:5432:5432' in db_sync['results']['db-steuer']['files'][COMPOSE_FILE]['diff']
+    assert 'repo1-path=/pgbackrest/db-steuer' in db_sync['results']['db-steuer']['files']['pgbackrest.conf']['diff']
     db_dir = tmp_path / 'srv_db'
     db_dir.mkdir()
     (db_dir / COMPOSE_FILE).write_text('old-db-compose\n')
@@ -994,13 +999,20 @@ async def test_phase3_upgrade_hardening(tmp_path):
         return [dict(db='ease_core', size_bytes=10 * 1024**3, connections=1, active=0, idle_in_tx=0, cache_hit_pct=99.0, coll_version='2.39', coll_actual='2.39')]
     pgb_out = json.dumps([dict(name='main', status=dict(message='ok'),
         backup=[dict(label='F1', type='full', timestamp=dict(start=now_ts - 60, stop=now_ts))], archive=[dict(min='1', max='2')])])
+    pgb_cmds = []
     def _pre_ssh(argv, inp, to):
         cmd = argv[-1]
         if 'df -BG' in cmd: return dict(returncode=0, stdout='Filesystem 1G-blocks Used Available Use% Mounted on\n/dev/sdb 50G 42G 8G 84% /mnt/HC_Volume_1\n', stderr='')
-        if 'pgbackrest' in cmd: return dict(returncode=0, stdout=pgb_out, stderr='')
+        if 'pgbackrest' in cmd:
+            pgb_cmds.append(cmd)
+            return dict(returncode=0, stdout=pgb_out, stderr='')
         return dict(returncode=0, stdout='', stderr='')
     pf = db_upgrade_preflight(env='prod', target_major=18, bucket='ease-prod-worm-backups', s3_client=s3, sql_runner=_pre_sql, ssh_runner=_pre_ssh)
     assert not pf['ok'] and any('Insufficient disk space' in b for b in pf['blockers']) and any('Major upgrade 17 -> 18' in w for w in pf['warnings'])
+    assert pgb_cmds and 'docker exec -u postgres "$PG_C" pgbackrest' in pgb_cmds[0]
+    from solvehetzner.db import db_pitr
+    pitr_dry = db_pitr('2026-12-25T10:15:00Z', env='dev', dry_run=True)
+    assert 'docker exec -u postgres "$PG_C" pgbackrest' in pitr_dry['command'] and '--type=time' in pitr_dry['command']
 
     # 3. Paddle secrets env check + rsc webhook signature contract
     ws = tmp_path / 'ws'

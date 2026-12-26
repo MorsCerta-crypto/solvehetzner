@@ -66,6 +66,12 @@ def _replace_db_name(db_url:str, db_name:str)->str:
 def _remote_pg_cmd(pg_cmd:str)->str:
     return f'if [ -S /var/run/postgresql/.s.PGSQL.5432 ]; then sudo -u postgres {pg_cmd}; else PG_C=$(docker ps --format "{{{{.Names}}}}" | grep -E "postgres" | head -n1); test -n "$PG_C" || {{ echo "No postgres container running" >&2; exit 2; }}; docker exec -i "$PG_C" {pg_cmd}; fi'
 
+def _remote_pgbackrest_cmd(args:str, *, prep_dir:str=None)->str:
+    td = shlex.quote(prep_dir) if prep_dir else ''
+    c_prep = f'docker exec "$PG_C" sh -c "mkdir -p {td} && chown postgres:postgres {td}" && ' if td else ''
+    h_prep = f'sudo mkdir -p {td} && sudo chown postgres:postgres {td} && ' if td else ''
+    return f'PG_C=$(docker ps --format "{{{{.Names}}}}" | grep -E "postgres" | head -n1); if [ -n "$PG_C" ] && docker exec "$PG_C" sh -c "command -v pgbackrest >/dev/null 2>&1"; then {c_prep}docker exec -u postgres "$PG_C" pgbackrest {args}; else {h_prep}sudo -u postgres pgbackrest {args}; fi'
+
 # %% #db00014
 def _exec_psql(sql:str, *, db_name:str='postgres', env:str='dev', db_url:str=None, node:str='db-1',
     open_ssh:bool=False, ops_token:str=None, sql_runner=None, ssh_runner=None, timeout:float=60.0)->str:
@@ -401,7 +407,7 @@ def backup_list(
     worm = _list_worm_objects(s3, bkt, pref)
     warnings, pgb = [], None
     if include_pgbackrest and senv != 'local':
-        res = ssh_run(f'sudo -u postgres pgbackrest --stanza={shlex.quote(stanza)} info --output=json',
+        res = ssh_run(_remote_pgbackrest_cmd(f'--stanza={shlex.quote(stanza)} info --output=json'),
             env=senv, node=node, open_ssh=open_ssh, check=False, runner=ssh_runner)
         if res.get('returncode') == 0 and (res.get('stdout') or '').strip():
             try: pgb = _parse_pgbackrest_info(res['stdout'])
@@ -692,15 +698,15 @@ def db_pitr(
     _require_confirm(f'db_pitr({target_time})', confirm=confirm, dry_run=dry_run)
     if db_name: _validate_ident(db_name, 'database')
     senv = normalize_env(env)
-    cmd = f'sudo -u postgres pgbackrest --stanza={shlex.quote(stanza)} --type=time --target={shlex.quote(target_time)} --target-action=promote --pg1-path={shlex.quote(target_dir)} restore'
+    pgb_args = f'--stanza={shlex.quote(stanza)} --type=time --target={shlex.quote(target_time)} --target-action=promote --pg1-path={shlex.quote(target_dir)} restore'
+    cmd = _remote_pgbackrest_cmd(pgb_args)
     post_steps = ['Start isolated PG instance on alternate port using target_dir',
         f'Run DSGVO PrivacyExecutor.replay_deletions() on restored {db_name or "databases"}',
         f'Dump {db_name} from PITR instance and atomically swap on primary' if db_name else 'Promote & verify cluster']
     if dry_run:
         return dict(env=senv, stanza=stanza, target_time=target_time, db_name=db_name,
             target_dir=target_dir, command=cmd, post_steps=post_steps, dry_run=True)
-    res = ssh_run(f'sudo mkdir -p {shlex.quote(target_dir)} && sudo chown postgres:postgres {shlex.quote(target_dir)} && {cmd}',
-        env=senv, node=node, open_ssh=open_ssh, timeout=3600, runner=ssh_runner)
+    res = ssh_run(_remote_pgbackrest_cmd(pgb_args, prep_dir=target_dir), env=senv, node=node, open_ssh=open_ssh, timeout=3600, runner=ssh_runner)
     return dict(env=senv, stanza=stanza, target_time=target_time, db_name=db_name, target_dir=target_dir,
         command=cmd, stdout=res.get('stdout', ''), post_steps=post_steps, dry_run=False, ok=True)
 
