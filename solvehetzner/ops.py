@@ -330,7 +330,10 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
             mtls_tls = f'  tls{" /certs/leaf.pem /certs/leaf.key" if is_local else ""} {{\n    client_auth {{\n      mode verify_if_given\n      trust_pool file {{\n        pem_file {_ADMIN_CA_CADDY_PATH}\n      }}\n    }}\n  }}\n'
             gate = '  @admin_unauth {\n    path /admin /admin/*\n    not expression `{tls_client_subject} != null && {tls_client_subject} != ""`\n  }\n  respond @admin_unauth 404\n'
             blocks.append(f'{host} {{\n{mtls_tls}{gate}  reverse_proxy {pid}:{port}\n}}')
-        else: blocks.append(f'{host} {{\n{tls_line}  reverse_proxy {pid}:{port}\n}}')
+        else:
+            blocks.append(f'{host} {{\n{tls_line}  reverse_proxy {pid}:{port}\n}}')
+            if env == 'dev' and pid == 'website' and host == f'dev.{domain}':
+                blocks.append(f'{domain}, www.{domain} {{\n  reverse_proxy {pid}:{port} {{\n    header_up Host {host}\n  }}\n}}')
     if is_local and any(pid == 'kanzlei' for _, pid, _ in product_routes):
         blocks.append(f'{_env_host(f"sites.{domain}", env)} {{\n{tls_line}  reverse_proxy kanzlei:8000\n}}')
     elif has_custom_domains and not is_local:
@@ -522,7 +525,7 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
     pypi_host:str='pypi.ease-ai.de', product_ids:set[str]=None, include_stopped:bool=None, wheelhouse_url:str=None, admin_mtls:bool=None, image_overrides:dict=None)->dict:
     "Render Docker Compose, Caddyfile, and Grafana Alloy config from */ease/product.yaml for Hetzner or local Compose-Run."
     ws, is_local = Path(workspace), env == 'local'
-    if include_stopped is None: include_stopped = is_local or bool(product_ids)
+    if include_stopped is None: include_stopped = (env != 'prod') or bool(product_ids)
     wh_url, env_dir = wheelhouse_url or _DEFAULT_WHEELHOUSE_URL, './env' if is_local else f'./secrets/{env}'
     auth_host = _env_host(f'auth.{domain}', env)
     products = discover_products(ws, product_ids=product_ids, include_stopped=include_stopped, always_include_core=is_local)
@@ -1028,9 +1031,10 @@ elif mode == 'restore':
         elif p.is_file(): p.unlink()
 '''
 
-def _stack_files_for_role(workspace:str|Path, env:str, role:str, *, db_host:str='10.24.0.200', bind_ip:str='10.24.0.250', image_overrides:dict=None)->tuple[str, dict]:
+def _stack_files_for_role(workspace:str|Path, env:str, role:str, *, db_host:str='10.24.0.200', bind_ip:str='10.24.0.250',
+    include_stopped:bool=None, image_overrides:dict=None)->tuple[str, dict]:
     if role == 'app':
-        r = render_stack(workspace, env=env, image_overrides=image_overrides)
+        r = render_stack(workspace, env=env, include_stopped=include_stopped, image_overrides=image_overrides)
         return REMOTE_APP_DIR, {COMPOSE_FILE: yaml.safe_dump(r['compose'], sort_keys=False), 'Caddyfile': r['caddyfile'], 'config.alloy': r['alloy']}
     if role == 'obs':
         r = render_obs_stack(workspace, env=env, bind_ip=bind_ip)
@@ -1040,6 +1044,9 @@ def _stack_files_for_role(workspace:str|Path, env:str, role:str, *, db_host:str=
         return REMOTE_OBS_DIR, files
     if role == 'db': return REMOTE_DB_DIR, {COMPOSE_FILE: yaml.safe_dump(_render_db_compose(db_host), sort_keys=False)}
     raise ValueError(f"role must be 'app', 'obs', or 'db', got {role!r}")
+
+_SYNC_UP_SH = r'''running=$(docker compose --profile all ps --services --status running 2>/dev/null)
+if [ -n "$running" ]; then docker compose --profile all up -d --no-deps $running; else docker compose up -d; fi'''
 
 # %% #c34f97f9
 def sync_stack(
@@ -1053,6 +1060,7 @@ def sync_stack(
     app_host:str=None, # Explicit bastion/app host
     open_ssh:bool=False, # Temporarily open `/32` SSH rule via `ephemeral_ssh_access`
     ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN` when `open_ssh=True`
+    include_stopped:bool=None, # Include stopped products (defaults to True for `dev`, False for `prod`)
     image_overrides:dict=None, # Optional image overrides passed to `render_stack`
     runner=None, # Optional SSH runner hook for tests
 )->dict:
@@ -1063,7 +1071,8 @@ def sync_stack(
     senv = normalize_env(env)
     if senv not in ('dev', 'prod'): raise ValueError(f"sync_stack requires env 'dev' or 'prod', got {senv!r}")
     if apply and senv == 'prod' and not confirm: raise RuntimeError('Refusing prod sync_stack(apply=True) without confirm=True.')
-    default_dir, base_expected = _stack_files_for_role(workspace, senv, role, image_overrides=image_overrides) if role != 'db' else (REMOTE_DB_DIR, None)
+    default_dir, base_expected = (REMOTE_DB_DIR, None) if role == 'db' else _stack_files_for_role(
+        workspace, senv, role, include_stopped=include_stopped, image_overrides=image_overrides)
     tdir = (stack_dir or default_dir).rstrip('/')
     tgt = target_nodes(senv, node, role=role)
     ctx = ephemeral_ssh_access(senv, ops_token=ops_token) if (open_ssh and runner is None) else nullcontext()
@@ -1091,7 +1100,7 @@ def sync_stack(
                 payload = {f: expected[f] for f in drifted}
                 ssh_run(['python3', '-c', _REMOTE_SYNC_PY, 'write', tdir], input_text=json.dumps(payload), **ssh_kw)
                 try:
-                    ssh_run(f'cd {shlex.quote(tdir)} && docker compose -f {shlex.quote(COMPOSE_FILE)} config -q', **ssh_kw)
+                    ssh_run(f'cd {shlex.quote(tdir)} && docker compose config -q', **ssh_kw)
                     if role == 'app' and 'Caddyfile' in drifted:
                         v = caddy_reload(senv, stack_dir=tdir, node=nd, validate_only=True, app_host=app_host, open_ssh=False, runner=runner)
                         if v.get('status') != 'PASS': raise RuntimeError(f"Caddyfile validation failed on {nd}: {v.get('error')}")
@@ -1101,8 +1110,7 @@ def sync_stack(
                 if role == 'app' and 'Caddyfile' in drifted:
                     r = caddy_reload(senv, stack_dir=tdir, node=nd, validate_only=False, app_host=app_host, open_ssh=False, runner=runner)
                     if r.get('status') != 'PASS': raise RuntimeError(f"Caddy reload failed on {nd}: {r.get('error')}")
-                if COMPOSE_FILE in drifted:
-                    ssh_run(f'cd {shlex.quote(tdir)} && docker compose -f {shlex.quote(COMPOSE_FILE)} up -d', **ssh_kw)
+                if COMPOSE_FILE in drifted: ssh_run(f'cd {shlex.quote(tdir)} && {{\n{_SYNC_UP_SH}\n}}', **ssh_kw)
                 applied = True
             node_results[nd] = dict(drifted=drifted, applied=applied, ok=not drifted or applied, files=files)
     return dict(env=senv, role=role, stack_dir=tdir, nodes=tgt, apply=apply, drifted=any_drift,
