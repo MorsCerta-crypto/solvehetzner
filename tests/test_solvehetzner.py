@@ -212,11 +212,12 @@ def test_ops_render_stack_deploy_and_worm_restore(tmp_path):
     (ws / 'kanzlei-website' / 'ease' / 'product.yaml').write_text('id: kanzlei\nhostname: kanzlei.ease-ai.de\ncustom_domains:\n  mode: public_website\nweb:\n  port: 8000\n')
     stack_k = render_stack(ws, env='dev')
     assert 'ask http://core:8000/internal/caddy/allow' in stack_k['caddyfile']
-    assert 'forward_auth http://core:8000' in stack_k['caddyfile'] and 'uri /internal/caddy/route' in stack_k['caddyfile']
-    assert 'header_up Host core:8000' in stack_k['caddyfile'] and 'copy_headers X-Ease-Upstream' in stack_k['caddyfile']
-    assert 'reverse_proxy {http.request.header.X-Ease-Upstream}' in stack_k['caddyfile'] and 'header_up -X-Ease-Upstream' in stack_k['caddyfile']
+    assert 'route {\n    request_header -X-Ease-Upstream\n    forward_auth http://core:8000' in stack_k['caddyfile']
+    assert 'uri /internal/caddy/route' in stack_k['caddyfile'] and 'header_up Host core:8000' in stack_k['caddyfile']
+    assert 'copy_headers X-Ease-Upstream' in stack_k['caddyfile'] and 'reverse_proxy {http.request.header.X-Ease-Upstream}' in stack_k['caddyfile']
+    assert 'header_up -X-Ease-Upstream' in stack_k['caddyfile']
     stack_k_loc = render_stack(ws, env='local')
-    assert 'sites.local.ease-ai.de' in stack_k_loc['caddyfile'] and 'forward_auth http://core:8000' in stack_k_loc['caddyfile']
+    assert 'sites.local.ease-ai.de' in stack_k_loc['caddyfile'] and 'reverse_proxy kanzlei:8000' in stack_k_loc['caddyfile']
     ws_p = tmp_path / 'ws-portal'
     (ws_p / 'steuerberater-platform' / 'ease').mkdir(parents=True)
     (ws_p / 'steuerberater-platform' / 'ease' / 'product.yaml').write_text('id: steuer\nhostname: steuer.ease-ai.de\ncustom_domains:\n  mode: client_portal\nweb:\n  port: 8000\n')

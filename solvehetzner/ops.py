@@ -331,10 +331,11 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
             gate = '  @admin_unauth {\n    path /admin /admin/*\n    not expression `{tls_client_subject} != null && {tls_client_subject} != ""`\n  }\n  respond @admin_unauth 404\n'
             blocks.append(f'{host} {{\n{mtls_tls}{gate}  reverse_proxy {pid}:{port}\n}}')
         else: blocks.append(f'{host} {{\n{tls_line}  reverse_proxy {pid}:{port}\n}}')
-    if has_custom_domains:
-        route = '  forward_auth http://core:8000 {\n    uri /internal/caddy/route\n    header_up Host core:8000\n    copy_headers X-Ease-Upstream\n  }\n  reverse_proxy {http.request.header.X-Ease-Upstream} {\n    header_up -X-Ease-Upstream\n  }'
-        if is_local: blocks.append(f'{_env_host(f"sites.{domain}", env)} {{\n{tls_line}{route}\n}}')
-        else: blocks.append(f'https:// {{\n  tls {{\n    on_demand\n  }}\n{route}\n}}')
+    if is_local and any(pid == 'kanzlei' for _, pid, _ in product_routes):
+        blocks.append(f'{_env_host(f"sites.{domain}", env)} {{\n{tls_line}  reverse_proxy kanzlei:8000\n}}')
+    elif has_custom_domains and not is_local:
+        route = '  route {\n    request_header -X-Ease-Upstream\n    forward_auth http://core:8000 {\n      uri /internal/caddy/route\n      header_up Host core:8000\n      copy_headers X-Ease-Upstream\n    }\n    reverse_proxy {http.request.header.X-Ease-Upstream} {\n      header_up -X-Ease-Upstream\n    }\n  }'
+        blocks.append(f'https:// {{\n  tls {{\n    on_demand\n  }}\n{route}\n}}')
     return '\n\n'.join(blocks) + '\n'
 
 # %% #18a23e23
@@ -541,7 +542,7 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
         services.update(psvcs)
         routes.append(route)
         if is_local: caddy_aliases.append(route[0])
-    if is_local and has_custom_domains: caddy_aliases.append(_env_host(f'sites.{domain}', env))
+    if is_local and 'kanzlei' in rendered: caddy_aliases.append(_env_host(f'sites.{domain}', env))
     caddyfile = _render_caddyfile(env, auth_host, pypi_host, routes, has_custom_domains, domain, admin_mtls=use_mtls)
     compose = dict(services=services, networks={'ease-internal': dict(driver='bridge')}, volumes=volumes)
     schedules = {'legal-graph-batch': _render_legal_graph_schedule(all(p['stopped'] for p in lg_prods))} if has_lg else {}
