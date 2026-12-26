@@ -255,10 +255,10 @@ def _mailpit_svc(env_dir:str)->dict:
         healthcheck=dict(test=['CMD', '/mailpit', 'readyz'], interval='5s', timeout='3s', retries=30))
 
 # %% #1b9e759d
-def _zitadel_login_svc(auth_host:str)->dict:
+def _zitadel_login_svc(auth_host:str, image:str=None)->dict:
     env = dict(ZITADEL_API_URL='http://zitadel:8080', NEXT_PUBLIC_BASE_PATH='/ui/v2/login',
         ZITADEL_SERVICE_USER_TOKEN_FILE='/zitadel-init/login-client.pat', CUSTOM_REQUEST_HEADERS=f'Host:{auth_host}')
-    return dict(image=STACK_IMAGES['zitadel_login'], restart='unless-stopped', environment=env,
+    return dict(image=image or STACK_IMAGES['zitadel_login'], restart='unless-stopped', environment=env,
         volumes=['./zitadel:/zitadel-init:ro'], networks=['ease-internal'], depends_on={'zitadel': dict(condition='service_healthy')})
 
 # %% #7bc5e386
@@ -411,15 +411,15 @@ def _render_product_services(p:dict, *, env:str, is_local:bool, env_dir:str, reg
 
 # %% #80ab48cb
 def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_url:str, auth_host:str,
-    domain:str, clamav_pids:list, lg_pids:list, admin_mtls:bool=False)->tuple[dict, dict, list]:
-    is_local = env == 'local'
+    domain:str, clamav_pids:list, lg_pids:list, admin_mtls:bool=False, image_overrides:dict=None)->tuple[dict, dict, list]:
+    is_local, imgs = env == 'local', {**STACK_IMAGES, **(image_overrides or {})}
     caddy_vols = ['./Caddyfile:/etc/caddy/Caddyfile:ro', 'caddy_data:/data', 'caddy_config:/config'] + (['./certs:/certs:ro'] if is_local else []) + ([f'./certs/admin-ca.pem:{_ADMIN_CA_CADDY_PATH}:ro'] if admin_mtls else [])
     caddy_aliases = [auth_host, _env_host(f'mail.{domain}', 'local'), _env_host(f's3.{domain}', 'local'),
         _env_host(f'paddle.{domain}', 'local')] if is_local else []
-    caddy = dict(image=STACK_IMAGES['caddy'], restart='unless-stopped', ports=['127.0.0.1:80:80', '127.0.0.1:443:443'] if is_local else ['80:80', '443:443'],
+    caddy = dict(image=imgs['caddy'], restart='unless-stopped', ports=['127.0.0.1:80:80', '127.0.0.1:443:443'] if is_local else ['80:80', '443:443'],
         volumes=caddy_vols, networks={'ease-internal': dict(aliases=caddy_aliases)} if is_local else ['ease-internal'])
     if not is_local: caddy['env_file'] = [f'{env_dir}/caddy.env']
-    clamav = dict(image='clamav/clamav-debian:latest' if is_local else STACK_IMAGES['clamav'], restart='unless-stopped',
+    clamav = dict(image='clamav/clamav-debian:latest' if is_local else imgs['clamav'], restart='unless-stopped',
         volumes=['clamav_db:/var/lib/clamav'], networks=['ease-internal'],
         healthcheck=dict(test=['CMD', 'clamdscan', '--ping', '3'], interval='10s', timeout='10s', start_period='180s', retries=30))
     if is_local: clamav['profiles'] = sorted(set(clamav_pids) | {'clamav', 'all'})
@@ -435,16 +435,16 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
         llm_relay['depends_on'] = {'llm-relay-migrate': dict(condition='service_completed_successfully'),
             'llm-mock': dict(condition='service_started')}
         _apply_local_ca(llm_relay)
-    alloy = dict(image=STACK_IMAGES['alloy'], restart='unless-stopped', profiles=['obs', 'all'],
+    alloy = dict(image=imgs['alloy'], restart='unless-stopped', profiles=['obs', 'all'],
         volumes=['./config.alloy:/etc/alloy/config.alloy:ro', '/var/run/docker.sock:/var/run/docker.sock:ro'],
         environment=dict(HETZNER_LOKI_PUSH_URL='${HETZNER_LOKI_PUSH_URL:-http://loki:3100/loki/api/v1/push}',
             HETZNER_METRICS_PUSH_URL='${HETZNER_METRICS_PUSH_URL:-http://victoriametrics:8428/api/v1/write}'),
         networks=['ease-internal'])
-    loki = dict(image=STACK_IMAGES['loki'], restart='unless-stopped', profiles=['obs', 'all'],
+    loki = dict(image=imgs['loki'], restart='unless-stopped', profiles=['obs', 'all'],
         command=['-config.file=/etc/loki/local-config.yaml'], volumes=['loki_data:/loki'], networks=['ease-internal'])
-    grafana = dict(image=STACK_IMAGES['grafana'], restart='unless-stopped', profiles=['obs', 'all'],
+    grafana = dict(image=imgs['grafana'], restart='unless-stopped', profiles=['obs', 'all'],
         ports=['127.0.0.1:3000:3000'], volumes=['grafana_data:/var/lib/grafana'], networks=['ease-internal'])
-    uptime_kuma = dict(image=STACK_IMAGES['uptime_kuma'], restart='unless-stopped', profiles=['obs', 'all'],
+    uptime_kuma = dict(image=imgs['uptime_kuma'], restart='unless-stopped', profiles=['obs', 'all'],
         ports=['127.0.0.1:3001:3001'], volumes=['uptime_kuma_data:/app/data'], networks=['ease-internal'])
     services = {'caddy': caddy, 'clamav': clamav, 'alloy': alloy, 'loki': loki, 'grafana': grafana,
         'uptime-kuma': uptime_kuma, 'ease-llm-relay': llm_relay}
@@ -457,14 +457,14 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
         services.update(lsvcs)
         volumes.update(lvols)
     else:
-        services['pypi-proxy'] = dict(image=STACK_IMAGES['python'], restart='unless-stopped', command=['python', '/app/pypi_proxy.py'],
+        services['pypi-proxy'] = dict(image=imgs['python'], restart='unless-stopped', command=['python', '/app/pypi_proxy.py'],
             env_file=[f'{env_dir}/pypi-proxy.env'], volumes=['./pypi_proxy.py:/app/pypi_proxy.py:ro'], networks=['ease-internal'],
             healthcheck=_http_healthcheck(8080, '/health', 'pypi-proxy'))
-        services['zitadel'] = dict(image=STACK_IMAGES['zitadel'], restart='unless-stopped',
+        services['zitadel'] = dict(image=imgs['zitadel'], restart='unless-stopped',
             command=['start-from-init', '--masterkeyFromEnv', '--tlsMode', 'external'],
             env_file=[f'{env_dir}/zitadel.env'], volumes=['./zitadel:/zitadel-init'], networks=['ease-internal'],
             healthcheck=dict(test=['CMD', '/app/zitadel', 'ready'], interval='5s', timeout='5s', start_period='20s', retries=40))
-        services['zitadel-login'] = _zitadel_login_svc(auth_host)
+        services['zitadel-login'] = _zitadel_login_svc(auth_host, imgs['zitadel_login'])
         if env == 'dev':
             _apply_local_ca(services['zitadel'])
             services['mailpit'] = _mailpit_svc(env_dir)
@@ -517,7 +517,7 @@ WantedBy=timers.target
 
 # %% #4c6132cb
 def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/morscerta-crypto', domain:str='ease-ai.de',
-    pypi_host:str='pypi.ease-ai.de', product_ids:set[str]=None, include_stopped:bool=None, wheelhouse_url:str=None, admin_mtls:bool=None)->dict:
+    pypi_host:str='pypi.ease-ai.de', product_ids:set[str]=None, include_stopped:bool=None, wheelhouse_url:str=None, admin_mtls:bool=None, image_overrides:dict=None)->dict:
     "Render Docker Compose, Caddyfile, and Grafana Alloy config from */ease/product.yaml for Hetzner or local Compose-Run."
     ws, is_local = Path(workspace), env == 'local'
     if include_stopped is None: include_stopped = is_local or bool(product_ids)
@@ -531,7 +531,8 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
     lg_pids = [p['id'] for p in lg_prods] if _find_dockerfile(ws / 'legal-graph') is not None else []
     has_lg = bool(lg_pids)
     services, volumes, caddy_aliases = _render_infra_services(ws, env=env, env_dir=env_dir, registry=registry,
-        wh_url=wh_url, auth_host=auth_host, domain=domain, clamav_pids=[p['id'] for p in products if p['uses_clamav']], lg_pids=lg_pids, admin_mtls=use_mtls)
+        wh_url=wh_url, auth_host=auth_host, domain=domain, clamav_pids=[p['id'] for p in products if p['uses_clamav']],
+        lg_pids=lg_pids, admin_mtls=use_mtls, image_overrides=image_overrides)
     routes = []
     for p in products:
         psvcs, route = _render_product_services(p, env=env, is_local=is_local, env_dir=env_dir, registry=registry,
@@ -1025,9 +1026,9 @@ elif mode == 'restore':
         elif p.is_file(): p.unlink()
 '''
 
-def _stack_files_for_role(workspace:str|Path, env:str, role:str, *, db_host:str='10.24.0.200', bind_ip:str='10.24.0.250')->tuple[str, dict]:
+def _stack_files_for_role(workspace:str|Path, env:str, role:str, *, db_host:str='10.24.0.200', bind_ip:str='10.24.0.250', image_overrides:dict=None)->tuple[str, dict]:
     if role == 'app':
-        r = render_stack(workspace, env=env)
+        r = render_stack(workspace, env=env, image_overrides=image_overrides)
         return REMOTE_APP_DIR, {COMPOSE_FILE: yaml.safe_dump(r['compose'], sort_keys=False), 'Caddyfile': r['caddyfile'], 'config.alloy': r['alloy']}
     if role == 'obs':
         r = render_obs_stack(workspace, env=env, bind_ip=bind_ip)
@@ -1050,6 +1051,7 @@ def sync_stack(
     app_host:str=None, # Explicit bastion/app host
     open_ssh:bool=False, # Temporarily open `/32` SSH rule via `ephemeral_ssh_access`
     ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN` when `open_ssh=True`
+    image_overrides:dict=None, # Optional image overrides passed to `render_stack`
     runner=None, # Optional SSH runner hook for tests
 )->dict:
     "Diff or sync rendered stack config (`compose.yaml`, `Caddyfile`, Alloy/obs files) to target nodes without touching `secrets/` or `.env`."
@@ -1059,7 +1061,7 @@ def sync_stack(
     senv = normalize_env(env)
     if senv not in ('dev', 'prod'): raise ValueError(f"sync_stack requires env 'dev' or 'prod', got {senv!r}")
     if apply and senv == 'prod' and not confirm: raise RuntimeError('Refusing prod sync_stack(apply=True) without confirm=True.')
-    default_dir, base_expected = _stack_files_for_role(workspace, senv, role) if role != 'db' else (REMOTE_DB_DIR, None)
+    default_dir, base_expected = _stack_files_for_role(workspace, senv, role, image_overrides=image_overrides) if role != 'db' else (REMOTE_DB_DIR, None)
     tdir = (stack_dir or default_dir).rstrip('/')
     tgt = target_nodes(senv, node, role=role)
     ctx = ephemeral_ssh_access(senv, ops_token=ops_token) if (open_ssh and runner is None) else nullcontext()
@@ -1103,6 +1105,66 @@ def sync_stack(
             node_results[nd] = dict(drifted=drifted, applied=applied, ok=not drifted or applied, files=files)
     return dict(env=senv, role=role, stack_dir=tdir, nodes=tgt, apply=apply, drifted=any_drift,
         ok=(not any_drift) or apply, results=node_results)
+
+# %% #5beed875
+def _parse_major_version(text:str)->int|None:
+    m = re.search(r'(?:^|:|\|)v?(\d+)\.\d+', str(text or ''))
+    return int(m.group(1)) if m else None
+
+#| export
+def upgrade_zitadel(
+    workspace:str|Path='.', # Workspace root containing `*/ease/product.yaml`
+    *, env:str='dev', # Target environment (`dev` or `prod`)
+    zitadel_image:str=None, login_image:str=None, # Pinned `@sha256:` image overrides (default: `STACK_IMAGES`)
+    bucket:str=None, node:str|list[str]=None, stack_dir:str=REMOTE_APP_DIR, # Target bucket, app nodes, and compose dir
+    rsc_url:str=None, service_token:str=None, auth_url:str=None, # Optional `rsc` maintenance & Zitadel auth URLs
+    confirm:bool=False, allow_major_jump:bool=False, # Prod confirmation and major-jump override
+    app_host:str=None, open_ssh:bool=False, ops_token:str=None, # SSH/firewall transport options
+    backup_fn=None, verify_fn=None, auth_fn=None, runner=None, http_client=None, dry_run:bool=False,
+)->dict:
+    "Upgrade Zitadel + `zitadel-login` safely: validate pins & major step, enable maintenance, verify DB backup, roll out across app nodes, and verify OIDC."
+    from contextlib import nullcontext
+    from solvehetzner.db import backup_now, backup_verify
+    from solvehetzner.infra import auth_check
+    from solvehetzner.remote import ephemeral_ssh_access, ssh_run
+    senv = normalize_env(env)
+    if senv not in ('dev', 'prod'): raise ValueError(f"upgrade_zitadel requires env 'dev' or 'prod', got {senv!r}")
+    z_img, l_img = zitadel_image or STACK_IMAGES['zitadel'], login_image or STACK_IMAGES['zitadel_login']
+    for lbl, ref in (('zitadel', z_img), ('zitadel-login', l_img)):
+        if ':latest' in ref or not _DIGEST_RE.search(ref): raise ValueError(f'{lbl} image must be @sha256-pinned without :latest: {ref}')
+    if not dry_run and senv == 'prod' and not confirm: raise RuntimeError('Refusing prod upgrade_zitadel without confirm=True.')
+    tgt, tdir = target_nodes(senv, node, role='app'), stack_dir.rstrip('/')
+    ctx = ephemeral_ssh_access(senv, ops_token=ops_token) if (open_ssh and runner is None and not dry_run) else nullcontext()
+    with ctx:
+        cur_major, tgt_major = None, _parse_major_version(z_img)
+        if not dry_run or runner is not None:
+            fmt = '{{.Config.Image}}|{{index .Config.Labels "org.opencontainers.image.version"}}'
+            icmd = f'cd {shlex.quote(tdir)} && cid=$(docker compose -f {shlex.quote(COMPOSE_FILE)} ps -q zitadel) && [ -n "$cid" ] && docker inspect --format {shlex.quote(fmt)} "$cid"'
+            ires = ssh_run(icmd, env=senv, node=tgt[0], app_host=app_host, open_ssh=False, ops_token=ops_token, check=False, runner=runner)
+            if ires.get('returncode') == 0: cur_major = _parse_major_version(ires.get('stdout', ''))
+        if cur_major is not None and tgt_major is not None and (tgt_major - cur_major) > 1 and not allow_major_jump:
+            raise RuntimeError(f'Refusing Zitadel major jump v{cur_major} -> v{tgt_major}: upgrade one major release at a time or pass allow_major_jump=True.')
+        if dry_run:
+            return dict(env=senv, nodes=tgt, zitadel_image=z_img, login_image=l_img, current_major=cur_major, target_major=tgt_major,
+                steps=['maintenance_on', 'backup_now', 'backup_verify', 'sync_and_restart', 'auth_check', 'maintenance_off'], dry_run=True)
+        mkw = dict(env=senv, rsc_url=rsc_url, service_token=service_token, remote=True, node=tgt,
+            app_host=app_host, open_ssh=False, ops_token=ops_token, deploy_dir=tdir, runner=runner, http_client=http_client)
+        maintenance('core', enabled=True, message='Zitadel upgrade in progress', **mkw)
+        bkp = backup_fn('zitadel') if backup_fn else backup_now('zitadel', bucket=bucket, env=senv, reason='pre-zitadel-upgrade', open_ssh=False, ssh_runner=runner)
+        s3_key = (bkp.get('backups') or [{}])[0].get('key') if isinstance(bkp, dict) else None
+        ver = verify_fn('zitadel', bkp) if verify_fn else backup_verify('zitadel', bucket=bucket, env=senv, s3_key=s3_key)
+        if isinstance(ver, dict) and ver.get('ok') is False: raise RuntimeError(f'Zitadel backup verification failed (maintenance remains ON): {ver}')
+        ov = dict(zitadel=z_img, zitadel_login=l_img) if (zitadel_image or login_image) else None
+        sync_stack(workspace, env=senv, role='app', node=tgt, stack_dir=tdir, apply=True, confirm=confirm,
+            app_host=app_host, open_ssh=False, ops_token=ops_token, image_overrides=ov, runner=runner)
+        for nd in tgt:
+            rcmd = f'cd {shlex.quote(tdir)} && docker pull {shlex.quote(z_img)} && docker pull {shlex.quote(l_img)} && docker compose -f {shlex.quote(COMPOSE_FILE)} up -d --wait --no-deps zitadel zitadel-login'
+            ssh_run(rcmd, env=senv, node=nd, app_host=app_host, open_ssh=False, ops_token=ops_token, runner=runner)
+        auth = auth_fn(senv) if auth_fn else auth_check(env=senv, auth_url=auth_url, http_client=http_client)
+        if auth.get('status') != 'PASS': raise RuntimeError(f"Zitadel auth_check failed after upgrade (maintenance remains ON): {auth.get('issues')}")
+        maintenance('core', enabled=False, message='', **mkw)
+        return dict(env=senv, nodes=tgt, zitadel_image=z_img, login_image=l_img, current_major=cur_major,
+            target_major=tgt_major, backup=bkp, verify=ver, auth=auth, ok=True, dry_run=False)
 
 # %% #596bf7db
 def _decode_key(key:str|bytes)->bytes:

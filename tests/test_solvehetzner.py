@@ -901,3 +901,124 @@ def test_phase2_upgrade_hardening(tmp_path):
     dp = docker_prune('prod', dry_run=True, runner=lambda a, i, t: dict(returncode=0, stdout='', stderr=''))
     dc = inspect_diff_config(env='prod', workspace=ws, runner=lambda a, i, t: dict(returncode=1, stdout='', stderr=''))
     assert set(cr['nodes']) == {'app-1', 'app-2'} and set(dp['nodes']) == {'app-1', 'app-2'} and set(dc['nodes']) == {'app-1', 'app-2'}
+
+
+@pytest.mark.asyncio
+async def test_phase3_upgrade_hardening(tmp_path):
+    from datetime import datetime, timezone
+    from pathlib import Path
+    from solvehetzner.cloud import doctor
+    from solvehetzner.db import backup_now, db_status, db_upgrade_preflight
+    from solvehetzner.infra import rolling_reboot, secrets_check
+    from solvehetzner.observability import inspect_runtime_drift
+    from solvehetzner.ops import upgrade_zitadel
+    from solvehetzner.paddle_mock import PaddleMockState, sign_paddle_webhook
+
+    # 1. Zitadel upgrade orchestrator: pin guard, major-jump guard, prod confirm, override writes compose.yaml, auth failure keeps maintenance ON
+    import shlex, subprocess, sys
+    from solvehetzner.remote import COMPOSE_FILE
+    z_v4 = 'ghcr.io/zitadel/zitadel:v4.0.0@sha256:' + '4' * 64
+    z_v3 = 'ghcr.io/zitadel/zitadel:v3.1.0@sha256:' + '3' * 64
+    l_v3 = 'ghcr.io/zitadel/zitadel-login:v3.1.0@sha256:' + '5' * 64
+    with pytest.raises(ValueError, match='@sha256-pinned'): upgrade_zitadel(env='dev', zitadel_image='ghcr.io/zitadel/zitadel:latest')
+    with pytest.raises(RuntimeError, match='confirm=True'): upgrade_zitadel(env='prod', zitadel_image=z_v3, login_image=l_v3)
+    zdir = tmp_path / 'z_srv'
+    zdir.mkdir()
+    (zdir / COMPOSE_FILE).write_text('services:\n  zitadel:\n    image: old\n')
+    maint_cmds = []
+    def _z_ssh(argv, inp, to):
+        cmd = argv[-1]
+        if '.maintenance-' in cmd: maint_cmds.append(cmd)
+        if 'docker inspect' in cmd: return dict(returncode=0, stdout='ghcr.io/zitadel/zitadel:v2.60.0|v2.60.0', stderr='')
+        if 'python3 -c' in cmd: subprocess.run([sys.executable, *shlex.split(cmd)[1:]], input=inp, text=True, check=True)
+        if cmd.startswith('cat '):
+            p = Path(shlex.split(cmd)[1])
+            return dict(returncode=0, stdout=p.read_text(), stderr='') if p.is_file() else dict(returncode=1, stdout='', stderr='missing')
+        return dict(returncode=0, stdout='', stderr='')
+    with pytest.raises(RuntimeError, match='major jump'): upgrade_zitadel(env='dev', zitadel_image=z_v4, login_image=l_v3, runner=_z_ssh)
+    with pytest.raises(RuntimeError, match='maintenance remains ON'):
+        upgrade_zitadel(tmp_path, env='dev', zitadel_image=z_v3, login_image=l_v3, stack_dir=str(zdir), backup_fn=lambda d: dict(key='k1'),
+            verify_fn=lambda d, b: dict(ok=True), auth_fn=lambda e: dict(status='FAIL', issues=['down']), runner=_z_ssh)
+    assert len(maint_cmds) == 1 and 'rm -f' not in maint_cmds[0]
+    ok_z = upgrade_zitadel(tmp_path, env='dev', zitadel_image=z_v3, login_image=l_v3, stack_dir=str(zdir), backup_fn=lambda d: dict(key='k1'),
+        verify_fn=lambda d, b: dict(ok=True), auth_fn=lambda e: dict(status='PASS', issues=[]), runner=_z_ssh)
+    z_comp = (zdir / COMPOSE_FILE).read_text()
+    assert ok_z['ok'] and any('rm -f' in c for c in maint_cmds) and z_v3 in z_comp and l_v3 in z_comp
+
+    # 2. DB globals backup, collation check, and upgrade preflight
+    s3, bkey = _FakeS3(), b'k' * 32
+    bk = backup_now('all', bucket='ease-prod-worm-backups', env='prod', key=bkey, s3_client=s3,
+        sql_runner=lambda sql, db: [dict(db='ease_core')], dump_fn=lambda _: b'PGDMP')
+    assert bk['count'] == 2 and '/globals/' in bk['globals_backup']['key']
+    coll_row = dict(db='ease_core', size_bytes=1024**3, connections=2, active=1, idle_in_tx=0, cache_hit_pct=99.0, coll_version='2.36', coll_actual='2.39')
+    st = db_status(env='prod', sql_runner=lambda sql, db: [coll_row])
+    assert len(st['collation_mismatches']) == 1 and not st['ok']
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    def _pre_sql(sql, db):
+        if 'server_version' in sql: return [dict(ver='17.2', ver_num=170002)]
+        return [dict(db='ease_core', size_bytes=10 * 1024**3, connections=1, active=0, idle_in_tx=0, cache_hit_pct=99.0, coll_version='2.39', coll_actual='2.39')]
+    pgb_out = json.dumps([dict(name='main', status=dict(message='ok'),
+        backup=[dict(label='F1', type='full', timestamp=dict(start=now_ts - 60, stop=now_ts))], archive=[dict(min='1', max='2')])])
+    def _pre_ssh(argv, inp, to):
+        cmd = argv[-1]
+        if 'df -BG' in cmd: return dict(returncode=0, stdout='Filesystem 1G-blocks Used Available Use% Mounted on\n/dev/sdb 50G 42G 8G 84% /mnt/HC_Volume_1\n', stderr='')
+        if 'pgbackrest' in cmd: return dict(returncode=0, stdout=pgb_out, stderr='')
+        return dict(returncode=0, stdout='', stderr='')
+    pf = db_upgrade_preflight(env='prod', target_major=18, bucket='ease-prod-worm-backups', s3_client=s3, sql_runner=_pre_sql, ssh_runner=_pre_ssh)
+    assert not pf['ok'] and any('Insufficient disk space' in b for b in pf['blockers']) and any('Major upgrade 17 -> 18' in w for w in pf['warnings'])
+
+    # 3. Paddle secrets env check + rsc webhook signature contract
+    ws = tmp_path / 'ws'
+    (ws / 'core' / 'ease').mkdir(parents=True)
+    (ws / 'core' / 'ease' / 'product.yaml').write_text("id: core\nhostname: core.ease-ai.de\nsecrets:\n  EASE_PADDLE_WEBHOOK_SECRET: req\n")
+    (ws / 'secrets').mkdir()
+    base_env = 'EASE_OWNER_ISSUER=https://a\nEASE_OIDC_ISSUER=https://a\nEASE_OWNER_SUBJECT=s\nEASE_PADDLE_WEBHOOK_SECRET=whsec_1\n'
+    (ws / 'secrets' / 'core.env').write_text(base_env + 'EASE_PADDLE_ENVIRONMENT=sandbox\n')
+    assert secrets_check('local', product='core', workspace=ws, stack_dir=str(ws))['status'] == 'PASS'
+    (ws / 'secrets' / 'core.env').write_text(base_env + 'EASE_PADDLE_ENVIRONMENT=live\n')
+    assert secrets_check('local', product='core', workspace=ws, stack_dir=str(ws))['status'] == 'FAIL'
+    import importlib
+    if importlib.util.find_spec('ease_core.billing'):
+        from ease_core.billing import verify_signature
+        delivered = []
+        pstate = PaddleMockState(webhook_url='http://core/webhooks/paddle', webhook_secret='whsec_contract',
+            webhook_sender=lambda u, b, h: (delivered.append((b, h)), 200)[1])
+        pstate.register_prices([dict(id='pri_1', unit_price=dict(amount='4900', currency_code='EUR'), billing_cycle=dict(interval='month', frequency=1))])
+        txn = pstate.create_transaction(dict(customer_id='ctm_1', items=[dict(price_id='pri_1', quantity=1)]))
+        pstate.complete_transaction(txn['id'])
+        raw, hdrs = delivered[0]
+        assert verify_signature(raw, hdrs['Paddle-Signature'], 'whsec_contract')
+        assert verify_signature(b'{}', sign_paddle_webhook(b'{}', 'whsec_contract', ts=1700000000), 'whsec_contract', now=1700000010)
+
+    # 4. Runtime drift (digest mismatch incl. same :latest tag with different image IDs, reboot, .venv, stale SSH), doctor firewall check, and rolling_reboot
+    def _drift_ssh(argv, inp, to):
+        is_a2 = '10.24.0.11' in argv[-2]
+        img = 'ghcr.io/x/core@sha256:bbb' if is_a2 else 'ghcr.io/x/core@sha256:aaa'
+        g_id = 'sha256:222' if is_a2 else 'sha256:111'
+        rb = '1' if is_a2 else '0'
+        out = f'---IMG---\ncore|{img}|{img}\ngrafana|grafana/grafana:latest|{g_id}\n---REBOOT---\n{rb}\n---VENV---\n0.1.0\n'
+        return dict(returncode=0, stdout=out, stderr='')
+    fw_rule = dict(direction='in', protocol='tcp', port='22', source_ips=['1.2.3.4/32'], description='solvehetzner-ssh-old')
+    with respx.mock(assert_all_called=False) as rs:
+        rs.get(f"{ENDPOINTS['cloud']}/firewalls").mock(return_value=httpx.Response(200, json=dict(
+            firewalls=[dict(id=1, name='ease-prod-app-fw', rules=[fw_rule])])))
+        dr = inspect_runtime_drift(env='prod', token='tok', runner=_drift_ssh)
+        assert not dr['ok'] and {'core', 'grafana'} <= set(dr['digest_mismatches']) and dr['latest_images']
+        assert dr['reboot_required'] == ['app-2'] and dr['venv_mismatches'] and len(dr['stale_ssh_rules']) == 1
+        _mock_hetzner_inventory(rs)
+        rs.get(f"{ENDPOINTS['cloud']}/firewalls").mock(return_value=httpx.Response(200, json=dict(
+            firewalls=[dict(id=1, name='ease-prod-app-fw', rules=[{**fw_rule, 'description': 'gha-deploy-stale'}])])))
+        async with HetznerApi(env='prod', token='read-tok') as api:
+            doc = await doctor(api, env='prod')
+            assert any('orphaned ephemeral SSH' in i for i in doc['issues'])
+    with pytest.raises(RuntimeError, match='confirm=True'): rolling_reboot('prod')
+    with respx.mock(assert_all_called=False) as rs:
+        rs.get(f"{ENDPOINTS['cloud']}/servers", params=dict(name='ease-prod-app-1')).mock(return_value=httpx.Response(200, json=dict(servers=[dict(id=101)])))
+        rs.get(f"{ENDPOINTS['cloud']}/servers", params=dict(name='ease-prod-app-2')).mock(return_value=httpx.Response(200, json=dict(servers=[dict(id=102)])))
+        rs.post(f"{ENDPOINTS['cloud']}/servers/101/actions/reboot").mock(return_value=httpx.Response(201, json=dict(action=dict(id=11, status='success'))))
+        rs.post(f"{ENDPOINTS['cloud']}/servers/102/actions/reboot").mock(return_value=httpx.Response(201, json=dict(action=dict(id=12, status='success'))))
+        rs.get(f"{ENDPOINTS['cloud']}/actions/11").mock(return_value=httpx.Response(200, json=dict(action=dict(id=11, status='success'))))
+        rs.get(f"{ENDPOINTS['cloud']}/actions/12").mock(return_value=httpx.Response(200, json=dict(action=dict(id=12, status='success'))))
+        rr = rolling_reboot('prod', confirm=True, ops_token='ops-tok', sleep_fn=lambda _: None,
+            runner=lambda a, i, t: dict(returncode=0, stdout='', stderr=''))
+        assert rr['status'] == 'PASS' and list(rr['nodes']) == ['app-1', 'app-2']

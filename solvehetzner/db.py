@@ -5,9 +5,9 @@
 # %% auto #0
 __all__ = ['PRODUCT_CONN_LIMIT', 'INSTANCE_MAX_CONNS', 'DEFAULT_STANZA', 'SDK_SYSTEM_TABLES', 'db_status', 'db_activity',
            'db_locks', 'db_slow_queries', 'db_bloat', 'db_cancel', 'db_kill', 'db_kill_idle', 'db_vacuum',
-           'db_psql_cmd', 'db_psql', 'backup_list', 'backup_now', 'backup_verify', 'check_rls', 'db_restore', 'db_pitr',
-           'db_cleanup_old', 'migration_lock_key', 'migrate_status', 'migrate_check', 'migrate_dry_run', 'migrate_run',
-           'migrate_repair']
+           'db_psql_cmd', 'db_psql', 'backup_list', 'backup_now', 'backup_verify', 'db_upgrade_preflight', 'check_rls',
+           'db_restore', 'db_pitr', 'db_cleanup_old', 'migration_lock_key', 'migrate_status', 'migrate_check',
+           'migrate_dry_run', 'migrate_run', 'migrate_repair']
 
 # %% #db00005
 import base64, hashlib, io, json, os, re, shlex, subprocess
@@ -113,12 +113,13 @@ _DB_STATUS_SQL = r'''SELECT d.datname AS db, pg_database_size(d.datname) AS size
     COUNT(a.pid) AS connections,
     COUNT(a.pid) FILTER (WHERE a.state = 'active') AS active,
     COUNT(a.pid) FILTER (WHERE a.state = 'idle in transaction') AS idle_in_tx,
-    COALESCE(ROUND(100.0 * s.blks_hit / NULLIF(s.blks_hit + s.blks_read, 0), 2), 100.0) AS cache_hit_pct
+    COALESCE(ROUND(100.0 * s.blks_hit / NULLIF(s.blks_hit + s.blks_read, 0), 2), 100.0) AS cache_hit_pct,
+    d.datcollversion AS coll_version, pg_database_collation_actual_version(d.oid) AS coll_actual
 FROM pg_database d
 LEFT JOIN pg_stat_activity a ON a.datname = d.datname
 LEFT JOIN pg_stat_database s ON s.datname = d.datname
 WHERE NOT d.datistemplate {db_filter}
-GROUP BY d.datname, s.blks_hit, s.blks_read ORDER BY d.datname'''
+GROUP BY d.datname, d.datcollversion, d.oid, s.blks_hit, s.blks_read ORDER BY d.datname'''
 
 def _parse_df_lines(text:str)->list[dict]:
     rows = []
@@ -150,19 +151,23 @@ def db_status(
     dbs = _run_psql_json(_DB_STATUS_SQL.format(db_filter=db_filter), env=env, db_url=db_url, node=node,
         open_ssh=open_ssh, sql_runner=sql_runner, ssh_runner=ssh_runner)
     total_conns = sum(int(r.get('connections', 0) or 0) for r in dbs)
-    warnings = []
+    warnings, coll_mismatches = [], []
     if total_conns >= int(INSTANCE_MAX_CONNS * 0.8): warnings.append(f'Total connections {total_conns}/{INSTANCE_MAX_CONNS} (>=80%)')
     for r in dbs:
         c, itx = int(r.get('connections', 0) or 0), int(r.get('idle_in_tx', 0) or 0)
         if str(r.get('db', '')).startswith('ease_') and c >= int(PRODUCT_CONN_LIMIT * 0.8):
             warnings.append(f"{r['db']} connections {c}/{PRODUCT_CONN_LIMIT} (>=80%)")
         if itx > 0: warnings.append(f"{r['db']} has {itx} idle-in-transaction session(s)")
+        cv, ca = r.get('coll_version'), r.get('coll_actual')
+        if cv and ca and cv != ca:
+            coll_mismatches.append(dict(db=r['db'], stored=cv, actual=ca))
+            warnings.append(f"{r['db']} collation mismatch ({cv} != {ca}); run REINDEX DATABASE")
     want_disk = include_host and not db_url and (ssh_runner or (not sql_runner and normalize_env(env) != 'local'))
     disk = _db_disk_usage(env=env, node=node, open_ssh=open_ssh, ssh_runner=ssh_runner) if want_disk else []
     for d in disk:
         if d['use_pct'] >= 80: warnings.append(f"Disk {d['mount']} at {d['use_pct']}%")
     return dict(env=normalize_env(env), node=node, ok=not warnings, total_connections=total_conns,
-        max_connections=INSTANCE_MAX_CONNS, product_limit=PRODUCT_CONN_LIMIT, databases=dbs, disk=disk, warnings=warnings)
+        max_connections=INSTANCE_MAX_CONNS, product_limit=PRODUCT_CONN_LIMIT, databases=dbs, collation_mismatches=coll_mismatches, disk=disk, warnings=warnings)
 
 # %% #db00019
 def db_activity(
@@ -411,6 +416,15 @@ def _remote_pg_dump(db_name:str, *, env:str, node:str, open_ssh:bool, ssh_runner
     res = ssh_run(cmd, env=env, node=node, open_ssh=open_ssh, timeout=3600, runner=ssh_runner)
     return base64.b64decode((res.get('stdout') or '').strip())
 
+def _dump_pg_globals(*, db_url:str=None, env:str='dev', node:str='db-1', open_ssh:bool=False, ssh_runner=None)->bytes:
+    if db_url:
+        safe, pw = _pg_safe_url(db_url)
+        res = subprocess.run(['pg_dumpall', '--globals-only', f'--dbname={safe}'], env=os.environ | dict(PGPASSWORD=pw), capture_output=True, check=False)
+        if res.returncode != 0: raise RuntimeError(f'pg_dumpall --globals-only failed ({res.returncode}): {res.stderr.decode("utf-8", "replace")[:300]}')
+        return res.stdout
+    cmd = '{ ' + _remote_pg_cmd('pg_dumpall -U postgres --globals-only') + '; } | base64 -w 0'
+    return base64.b64decode((ssh_run(cmd, env=env, node=node, open_ssh=open_ssh, timeout=600, runner=ssh_runner).get('stdout') or '').strip())
+
 # %% #db00033
 def backup_now(
     db_name:str='all', # Single database name or `'all'` for every non-template DB on `db-1`
@@ -422,7 +436,7 @@ def backup_now(
     reason:str=None, # Optional operator reason tag
     endpoint_url:str=None, region:str='nbg1', prefix:str='pg-worm',
     s3_client=None, dump_fn=None, node:str='db-1', open_ssh:bool=False,
-    ssh_runner=None, sql_runner=None, dry_run:bool=False,
+    include_globals:bool=True, ssh_runner=None, sql_runner=None, dry_run:bool=False,
 )->dict:
     "Create an immediate encrypted WORM backup for one database or all databases on `db-1`."
     senv = normalize_env(env)
@@ -440,7 +454,14 @@ def backup_now(
             endpoint_url=endpoint_url, region=region, prefix=prefix, s3_client=s3_client, dump_fn=df, dry_run=dry_run)
         if reason: r['reason'] = reason
         results.append(r)
-    return dict(env=senv, bucket=bkt, count=len(results), reason=reason, dry_run=dry_run, backups=results)
+    globals_bkp = None
+    if db_name == 'all' and include_globals:
+        gdf = dump_fn or (lambda _u: _dump_pg_globals(db_url=db_url, env=senv, node=node, open_ssh=open_ssh, ssh_runner=ssh_runner))
+        globals_bkp = backup_worm('globals', bkt, db_url=db_url or '', env=senv, key=key, retention_days=retention_days,
+            endpoint_url=endpoint_url, region=region, prefix=prefix, s3_client=s3_client, dump_fn=gdf, dry_run=dry_run)
+        if reason: globals_bkp['reason'] = reason
+        results.append(globals_bkp)
+    return dict(env=senv, bucket=bkt, count=len(results), reason=reason, dry_run=dry_run, globals_backup=globals_bkp, backups=results)
 
 def backup_verify(
     db_name:str, # Database name to verify
@@ -453,6 +474,55 @@ def backup_verify(
     return restore_drill(_validate_ident(db_name, 'database'), bucket or _default_worm_bucket(senv),
         admin_db_url=admin_db_url, key=key, endpoint_url=endpoint_url, s3_key=s3_key, prefix=prefix,
         env=senv, region=region, s3_client=s3_client, replay_fn=replay_fn, restore_fn=restore_fn, drop_fn=drop_fn, dry_run=dry_run)
+
+# %% #fb4418eb
+def _age_hours(ts_val, now_ts:float)->float|None:
+    if not ts_val: return None
+    if isinstance(ts_val, (int, float)): return round((now_ts - float(ts_val)) / 3600.0, 2)
+    try: return round((now_ts - datetime.fromisoformat(str(ts_val).replace('Z', '+00:00')).timestamp()) / 3600.0, 2)
+    except ValueError: return None
+
+def db_upgrade_preflight(
+    *, env:str='dev', node:str='db-1', target_major:int=None, bucket:str=None, # Target env, DB node, target PG major, WORM bucket
+    max_backup_age_hours:float=26.0, db_url:str=None, stanza:str=DEFAULT_STANZA, # Backup freshness threshold and DB transport
+    open_ssh:bool=False, s3_client=None, sql_runner=None, ssh_runner=None,
+)->dict:
+    "Check PostgreSQL version, collation consistency, volume headroom (>=2x PGDATA), and backup freshness before an engine upgrade."
+    from contextlib import nullcontext
+    from solvehetzner.remote import ephemeral_ssh_access
+    senv, blockers, warnings = normalize_env(env), [], []
+    ctx = ephemeral_ssh_access(senv) if (open_ssh and ssh_runner is None and not db_url and senv != 'local') else nullcontext()
+    with ctx:
+        vrows = _run_psql_json("SELECT current_setting('server_version') AS ver, current_setting('server_version_num')::int AS ver_num",
+            env=senv, db_url=db_url, node=node, open_ssh=False, sql_runner=sql_runner, ssh_runner=ssh_runner)
+        pg_ver, vnum = str((vrows[0] if vrows else {}).get('ver') or ''), int((vrows[0] if vrows else {}).get('ver_num') or 0)
+        cur_major = vnum // 10000 if vnum else None
+        if target_major and cur_major and int(target_major) > cur_major:
+            warnings.append(f'Major upgrade {cur_major} -> {int(target_major)}: use pg_upgrade or dump/restore, run pgbackrest stanza-upgrade, and check PG18 /var/lib/postgresql mount layout.')
+        st = db_status(env=senv, db_url=db_url, node=node, open_ssh=False, sql_runner=sql_runner, ssh_runner=ssh_runner)
+        colls = list(st.get('collation_mismatches') or [])
+        if colls: blockers.append(f"Collation mismatches in {[c['db'] for c in colls]}; run REINDEX DATABASE before upgrade.")
+        total_gb = round(sum(int(r.get('size_bytes', 0) or 0) for r in st['databases']) / (1024 ** 3), 2)
+        required_gb = max(1.0, round(total_gb * 2.0, 2))
+        disks = st.get('disk') or []
+        vol = next((d for d in disks if str(d.get('mount', '')).startswith('/mnt/HC_Volume')), disks[0] if disks else None)
+        avail_gb = float(str(vol['avail']).rstrip('G')) if vol and str(vol.get('avail', '')).rstrip('G').replace('.', '', 1).isdigit() else None
+        if avail_gb is not None and avail_gb < required_gb:
+            blockers.append(f"Insufficient disk space on {vol['mount']}: {avail_gb}G free < {required_gb}G required (2x PGDATA); resize volume first.")
+        now_ts, worm_age, pgb_age = datetime.now(timezone.utc).timestamp(), None, None
+        try:
+            bl = backup_list(env=senv, bucket=bucket, s3_client=s3_client, node=node, stanza=stanza, open_ssh=False, ssh_runner=ssh_runner)
+            w_ages = [a for b in bl['worm_backups'] if (a := _age_hours(b.get('last_modified'), now_ts)) is not None]
+            worm_age = min(w_ages) if w_ages else None
+            if worm_age is None or worm_age > max_backup_age_hours: blockers.append(f'WORM backup missing or stale ({worm_age}h > {max_backup_age_hours}h); run `backup now` first.')
+            p_ages = [a for b in ((bl.get('pgbackrest') or {}).get('backups') or []) if b.get('type') == 'full' and (a := _age_hours(b.get('stop'), now_ts)) is not None]
+            pgb_age = min(p_ages) if p_ages else None
+            if pgb_age is None and senv != 'local': warnings.append('No pgBackRest full backup reported on db node.')
+            elif pgb_age is not None and pgb_age > max_backup_age_hours * 7: warnings.append(f'Latest pgBackRest full backup is {pgb_age}h old.')
+        except Exception as exc: blockers.append(f'Backup freshness check failed: {str(exc)[:140]}')
+    return dict(env=senv, node=node, ok=not blockers, blockers=blockers, warnings=warnings, pg_version=pg_ver, current_major=cur_major,
+        target_major=target_major, collation_mismatches=colls, total_db_gb=total_gb, avail_gb=avail_gb, required_gb=required_gb,
+        worm_age_hours=worm_age, pgbackrest_age_hours=pgb_age)
 
 # %% #db00036
 def check_rls(

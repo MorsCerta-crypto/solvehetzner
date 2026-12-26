@@ -5,7 +5,7 @@
 # %% auto #0
 __all__ = ['METRIC_PRESETS', 'query_metrics', 'query_metrics_range', 'live_metrics', 'bugsink_issues', 'bugsink_event',
            'uptime_status', 'docker_logs', 'caddy_logs', 'recent_errors', 'container_status', 'inspect_service',
-           'inspect_diff_config', 'TriageReport', 'triage']
+           'inspect_diff_config', 'inspect_runtime_drift', 'TriageReport', 'triage']
 
 # %% #o0000005
 import difflib, json, os, re, shlex, subprocess
@@ -495,6 +495,81 @@ def inspect_diff_config(
     drifted_all = sorted({f for r in per_node.values() for f in r['drifted']})
     return dict(env=senv, nodes=per_node, drifted=drifted_all, ok=all(r['ok'] for r in per_node.values()))
 
+# %% #1c1975f5
+_DRIFT_PROBE = r"""echo '---IMG---'
+ids=$(docker ps -q 2>/dev/null || true)
+[ -n "$ids" ] && docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}|{{.Config.Image}}|{{.Image}}' $ids 2>/dev/null || true
+echo '---REBOOT---'
+[ -f /var/run/reboot-required ] && echo 1 || echo 0
+echo '---VENV---'
+/srv/ease/.venv/bin/python -c "import importlib.metadata as m; print(m.version('solvehetzner'))" 2>/dev/null || true
+"""
+
+def _parse_drift_probe(out:str, nd:str, local_ver:str)->tuple[dict, list, bool, str|None]:
+    sec, imgs, latest, reboot, venv_v = '', {}, [], False, None
+    for ln in out.splitlines():
+        s = ln.strip()
+        if s in ('---IMG---', '---REBOOT---', '---VENV---'):
+            sec = s
+            continue
+        if not s: continue
+        if sec == '---IMG---' and '|' in s:
+            parts = s.split('|')
+            svc, ref, img_id = parts[0], parts[1], (parts[2] if len(parts) >= 3 and parts[2] else parts[1])
+            if svc: imgs[svc] = img_id
+            if ref.endswith(':latest'): latest.append(dict(node=nd, service=svc or ref, image=ref))
+        elif sec == '---REBOOT---' and s == '1': reboot = True
+        elif sec == '---VENV---' and local_ver and s != local_ver: venv_v = s
+    return imgs, latest, reboot, venv_v
+
+# %% #32895232
+def inspect_runtime_drift(
+    *, env:str='dev', node:str|list[str]=None, open_ssh:bool=False, ops_token:str=None, # Target env, nodes, SSH options
+    token:str=None, http_client:httpx.Client=None, runner=None, **ssh_kw,
+)->dict:
+    "Detect multi-node image-digest drift, running `:latest` images, pending kernel reboots, server `.venv` version drift, and orphaned SSH firewall rules."
+    from contextlib import nullcontext
+    from importlib.metadata import PackageNotFoundError, version as pkg_version
+    from solvehetzner.client import ENDPOINTS, HetznerAuth
+    from solvehetzner.remote import ephemeral_ssh_access
+    senv = normalize_env(env)
+    tgt = target_nodes(senv, node, role='app')
+    try: local_ver = pkg_version('solvehetzner')
+    except PackageNotFoundError: local_ver = ''
+    app_imgs, latest_imgs, reboot_nodes, venv_mismatches, warnings = {}, [], [], {}, []
+    ctx = ephemeral_ssh_access(senv, ops_token=ops_token) if (open_ssh and runner is None and senv != 'local') else nullcontext()
+    with ctx:
+        for nd in tgt:
+            res = _run_node(_DRIFT_PROBE, env=senv, node=nd, open_ssh=False, check=False, runner=runner, **ssh_kw)
+            out = res.get('stdout', '')
+            if res.get('returncode', 0) != 0 or '---IMG---' not in out: continue
+            imgs, latest, rb, vv = _parse_drift_probe(out, nd, local_ver)
+            app_imgs[nd] = imgs
+            latest_imgs.extend(latest)
+            if rb: reboot_nodes.append(nd)
+            if vv: venv_mismatches[nd] = vv
+    svcs = sorted({s for m in app_imgs.values() for s in m}) if len(app_imgs) > 1 else []
+    digest_mismatches = {s: {nd: m.get(s) for nd, m in app_imgs.items()} for s in svcs if len({m.get(s) for m in app_imgs.values()}) > 1}
+    stale_ssh = []
+    if senv != 'local' and (http_client is not None or token or any(os.environ.get(k) for k in ('HCLOUD_READ_TOKEN', 'SOLVEHETZNER_TOKEN', 'HCLOUD_TOKEN'))):
+        own, cli = http_client is None, http_client or httpx.Client(timeout=10.0)
+        try:
+            r = cli.get(f"{ENDPOINTS['cloud']}/firewalls", params=dict(name=f'ease-{senv}-app-fw'), headers=HetznerAuth(token=token).headers())
+            if r.status_code == 200:
+                stale_ssh = [dict(firewall=fw.get('name', ''), description=str(ru.get('description') or ''), source_ips=list(ru.get('source_ips') or []))
+                    for fw in (r.json() or {}).get('firewalls') or [] for ru in fw.get('rules') or []
+                    if str(ru.get('description') or '').startswith(('solvehetzner-ssh-', 'gha-deploy-'))]
+        except Exception: pass
+        finally:
+            if own: cli.close()
+    if digest_mismatches: warnings.append(f'Image digest mismatch across app nodes: {sorted(digest_mismatches)}')
+    if latest_imgs: warnings.append(f"{len(latest_imgs)} container(s) running floating :latest")
+    if reboot_nodes: warnings.append(f'Kernel reboot required on: {reboot_nodes}')
+    if venv_mismatches: warnings.append(f'solvehetzner .venv mismatch (local={local_ver}): {venv_mismatches}')
+    if stale_ssh: warnings.append(f'{len(stale_ssh)} orphaned ephemeral SSH firewall rule(s)')
+    return dict(env=senv, nodes=tgt, ok=not warnings, digest_mismatches=digest_mismatches, latest_images=latest_imgs,
+        reboot_required=reboot_nodes, venv_mismatches=venv_mismatches, stale_ssh_rules=stale_ssh, local_version=local_ver, warnings=warnings)
+
 # %% #o0000038
 class TriageReport(AttrDict):
     "Unified 30-second incident triage snapshot across health, containers, logs, Bugsink, metrics, and host resources."
@@ -558,6 +633,7 @@ def triage(
     vm_url:str=None, # Optional direct VictoriaMetrics URL
     bugsink_url:str=None, # Optional direct Bugsink URL
     uptime_url:str=None, # Optional direct Uptime Kuma URL
+    include_drift:bool=True, # Check runtime drift (digest parity, :latest, reboot-required, .venv, stale SSH)
     http_client:httpx.Client=None, # Optional pre-configured httpx.Client
     runner=None, # Optional test hook passed to `ssh_run`
     **ssh_kw,
@@ -592,6 +668,12 @@ def triage(
     except Exception as e:
         warns.append(f'host: {str(e)[:80]}')
         host_st, host_sum, host_det = 'WARN', 'unavailable', {}
+    drift_res = None
+    if include_drift and senv != 'local':
+        try:
+            drift_res = inspect_runtime_drift(env=senv, node=None if node == 'app-1' else node, open_ssh=open_ssh, runner=runner, **ssh_kw)
+            warns.extend(drift_res.get('warnings') or [])
+        except Exception: pass
     if http_st == 'CRITICAL' or unhealthy or oom_cnt or up_down or host_st == 'CRITICAL': overall = 'CRITICAL'
     elif err_info['count'] or len(bs) or restarts or host_st == 'WARN' or warns: overall = 'DEGRADED'
     else: overall = 'HEALTHY'
@@ -599,4 +681,4 @@ def triage(
         containers=ctrs, containers_total=len(ctrs), containers_unhealthy=len(unhealthy), containers_oom=oom_cnt, restarts=restarts,
         error_source=err_info['source'], error_count=err_info['count'], errors=err_info['logs'],
         bugsink_count=len(bs), bugsink=bs, metrics=metrics, uptime=up, uptime_total=len(up), uptime_down=up_down,
-        host_status=host_st, host_summary=host_sum, host=host_det, warnings=warns)
+        host_status=host_st, host_summary=host_sum, host=host_det, drift=drift_res, warnings=warns)

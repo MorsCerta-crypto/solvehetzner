@@ -178,11 +178,20 @@ async def health(api, env:str=None)->HealthReport:
 
 # %% #1a199987
 async def doctor(api, *, env:str=None, health_urls:list[str]=None, worm_buckets:list[str]=None,
-    s3_client=None, http_client=None)->dict:
-    "Run an operational doctor check across Hetzner health, `/health/ready` endpoints, and S3 WORM buckets."
+    workspace:str|Path=None, s3_client=None, http_client=None)->dict:
+    "Run an operational doctor check across Hetzner health, firewalls, stack image pins, `/health/ready` endpoints, and S3 WORM buckets."
     from solvehetzner.storage import verify_bucket_worm
     rep = await health(api, env=env)
     endpoint_checks, bucket_checks, issues = [], [], list(rep.get('warnings') or [])
+    try: fw_audit = await firewall_audit(api, env=env)
+    except Exception: fw_audit = dict(status='SKIP', stale_ssh_rules=[], public_ssh_rules=[], unexpected_public_ports=[])
+    if fw_audit.get('stale_ssh_rules'): issues.append(f"{len(fw_audit['stale_ssh_rules'])} orphaned ephemeral SSH firewall rule(s)")
+    if fw_audit.get('public_ssh_rules'): issues.append(f"{len(fw_audit['public_ssh_rules'])} public SSH firewall rule(s)")
+    stack_chk = None
+    if workspace:
+        from solvehetzner.ops import check_stack_images
+        stack_chk = check_stack_images(workspace)
+        issues.extend(stack_chk.get('issues') or [])
     if health_urls:
         owns = http_client is None
         hc = http_client or httpx.AsyncClient(timeout=10.0, trust_env=False)
@@ -202,8 +211,11 @@ async def doctor(api, *, env:str=None, health_urls:list[str]=None, worm_buckets:
         res = verify_bucket_worm(bkt, region='nbg1', s3_client=s3_client)
         bucket_checks.append(res)
         if not res['ok']: issues.append(f'S3 bucket {bkt} lacks Versioning or Object Lock')
-    overall = 'FAIL' if rep.get('status') == 'FAIL' or any(not c['ok'] for c in endpoint_checks + bucket_checks) else ('WARN' if issues else 'PASS')
-    return dict(env=rep.get('env'), status=overall, health=dict(rep), endpoints=endpoint_checks, worm_buckets=bucket_checks, issues=issues)
+    has_fail = (rep.get('status') == 'FAIL' or fw_audit.get('status') == 'FAIL'
+        or any(not c['ok'] for c in endpoint_checks + bucket_checks) or (stack_chk is not None and not stack_chk['ok']))
+    overall = 'FAIL' if has_fail else ('WARN' if issues else 'PASS')
+    return dict(env=rep.get('env'), status=overall, health=dict(rep), firewall_audit=fw_audit,
+        stack_images=stack_chk, endpoints=endpoint_checks, worm_buckets=bucket_checks, issues=issues)
 
 # %% #8e955299
 async def drift(api, workspace:str='.')->ResultList:

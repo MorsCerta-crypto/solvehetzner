@@ -52,6 +52,7 @@ logs.recent observability:recent_errors
 inspect.containers observability:container_status
 inspect.service observability:inspect_service
 inspect.diff-config observability:inspect_diff_config
+inspect.drift observability:inspect_runtime_drift
 db.status db:db_status
 db.activity db:db_activity
 db.locks db:db_locks
@@ -66,6 +67,7 @@ db.psql db:db_psql
 db.restore db:db_restore
 db.pitr db:db_pitr
 db.cleanup-old db:db_cleanup_old
+db.upgrade-preflight db:db_upgrade_preflight
 backup.list db:backup_list
 backup.now db:backup_now
 backup.verify db:backup_verify
@@ -79,6 +81,7 @@ deploy.rollback ops:rollback
 ops.maintenance ops:maintenance
 ops.restart ops:restart_service
 ops.sync-stack ops:sync_stack
+ops.upgrade-zitadel ops:upgrade_zitadel
 infra.tls-check infra:tls_check
 infra.caddy-reload infra:caddy_reload
 infra.auth-check infra:auth_check
@@ -86,6 +89,7 @@ infra.secrets-check infra:secrets_check
 infra.disk infra:disk_status
 infra.docker-prune infra:docker_prune
 infra.server-reboot cloud:server_reboot
+infra.rolling-reboot infra:rolling_reboot
 infra.server-rescue cloud:server_rescue
 infra.volume-resize cloud:volume_resize
 infra.firewall-clean-ssh remote:cleanup_ephemeral_ssh_rules
@@ -275,6 +279,8 @@ def main(
     firewall_name:str=None, # Explicit Hetzner firewall name (`fw-clean-ssh`)
     ntfy_url:str=None, # Explicit ntfy webhook URL (`drill alert`)
     keep_last:int=None, # Digests to keep per product (`infra docker-prune`)
+    target_major:int=None, # Target PostgreSQL major version (`db upgrade-preflight`)
+    allow_major_jump:bool=False, # Allow skipping Zitadel major versions (`ops upgrade-zitadel`)
     open_ssh:bool=False, # Auto-open ephemeral `/32` SSH rule on `ease-<env>-app-fw`
     to_scratch:bool=False, # Preview restore into scratch DB (`db restore`)
     force_image_only:bool=False, # Override schema guard (`deploy rollback`)
