@@ -905,12 +905,12 @@ def test_phase2_upgrade_hardening(tmp_path):
     fail_val['on'] = False
     sync_cmds = []
     def _sync_ssh_track(argv, inp, to):
-        sync_cmds.append(argv[-1])
+        sync_cmds.append((argv[-1], to))
         return _sync_ssh(argv, inp, to)
     ok_sync = sync_stack(ws, env='dev', stack_dir=str(live_dir), apply=True, app_host='1.2.3.4', runner=_sync_ssh_track)
     assert ok_sync['results']['app-1']['applied'] and 'auth.dev.ease-ai.de' in (live_dir / 'Caddyfile').read_text() and (live_dir / 'Caddyfile').stat().st_ino == orig_ino
     assert 'steuer.dev.ease-ai.de' in (live_dir / 'Caddyfile').read_text()
-    assert any('--profile all up -d --no-deps $running' in c for c in sync_cmds)
+    assert any('--profile all up -d --no-deps $running' in c and t == 300 for c, t in sync_cmds)
     assert 'steuer' not in render_stack(ws, env='prod')['products']
     (ws / 'ease-ai-website' / 'ease').mkdir(parents=True)
     (ws / 'ease-ai-website' / 'ease' / 'product.yaml').write_text('id: website\nhostname: ease-ai.de\nweb:\n  port: 8000\n')
@@ -918,6 +918,18 @@ def test_phase2_upgrade_hardening(tmp_path):
     assert 'ease-ai.de, www.ease-ai.de {\n  reverse_proxy website:8000 {\n    header_up Host dev.ease-ai.de\n  }\n}' in dev_cf
     db_sync = sync_stack(ws, env='prod', role='db', node='db-steuer', app_host='1.2.3.4', runner=lambda a, i, t: dict(returncode=1, stdout='', stderr=''))
     assert db_sync['results']['db-steuer']['drifted'] == [COMPOSE_FILE] and '10.24.0.201:5432:5432' in db_sync['results']['db-steuer']['files'][COMPOSE_FILE]['diff']
+    db_dir = tmp_path / 'srv_db'
+    db_dir.mkdir()
+    (db_dir / COMPOSE_FILE).write_text('old-db-compose\n')
+    def _db_guard_ssh(argv, inp, to):
+        cmd = argv[-1]
+        if 'PG_DATA_DIR=' in cmd: return dict(returncode=1, stdout='', stderr='Missing PG_DATA_DIR in .env')
+        return _sync_ssh(argv, inp, to)
+    with pytest.raises(RuntimeError, match='PG_DATA_DIR'):
+        sync_stack(ws, env='dev', role='db', stack_dir=str(db_dir), apply=True, app_host='1.2.3.4', runner=_db_guard_ssh)
+    assert (db_dir / COMPOSE_FILE).read_text() == 'old-db-compose\n'
+    from solvehetzner.local_stack import _DB_BOOTSTRAP_SH
+    assert "printf 'PG_DATA_DIR=%s\\n' \"$pg_dir\" > .env && chmod 600 .env" in _DB_BOOTSTRAP_SH
     assert COMPOSE_FILE in sync_stack(ws, env='dev', role='obs', app_host='1.2.3.4', runner=lambda a, i, t: dict(returncode=1, stdout='', stderr=''))['results']['obs-1']['drifted']
 
     cr = caddy_reload('prod', dry_run=True)

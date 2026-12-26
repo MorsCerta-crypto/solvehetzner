@@ -968,7 +968,8 @@ vol=$(ls -d /mnt/HC_Volume_* 2>/dev/null | head -n1 || true)
 pg_dir="${vol:+${vol}/pgdata}"
 pg_dir="${pg_dir:-/var/lib/postgresql/pgdata}"
 sudo mkdir -p "$pg_dir" && sudo chmod 700 "$pg_dir"
-PG_DATA_DIR="$pg_dir" docker compose up -d --wait postgres
+printf 'PG_DATA_DIR=%s\n' "$pg_dir" > .env && chmod 600 .env
+docker compose up -d --wait postgres
 docker compose exec -T postgres psql -U postgres -v ON_ERROR_STOP=1 < init-db.sql
 """
 

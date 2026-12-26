@@ -1048,6 +1048,34 @@ def _stack_files_for_role(workspace:str|Path, env:str, role:str, *, db_host:str=
 _SYNC_UP_SH = r'''running=$(docker compose --profile all ps --services --status running 2>/dev/null)
 if [ -n "$running" ]; then docker compose --profile all up -d --no-deps $running; else docker compose up -d; fi'''
 
+_DB_PGDATA_GUARD_SH = r'''vol=$(ls -d /mnt/HC_Volume_* 2>/dev/null | head -n1 || true)
+if [ -n "$vol" ] && ! grep -qE '^PG_DATA_DIR=' .env 2>/dev/null; then
+  echo "Missing PG_DATA_DIR in $(pwd)/.env while Hetzner volume $vol exists (set PG_DATA_DIR=${vol}/pgdata)" >&2
+  exit 1
+fi'''
+
+# %% #91ed2da0
+def _apply_node_sync(senv:str, role:str, nd:str, tdir:str, expected:dict, drifted:list[str], app_host:str, runner, ssh_kw:dict):
+    from solvehetzner.infra import caddy_reload
+    from solvehetzner.remote import ssh_run
+    payload = {f: expected[f] for f in drifted}
+    ssh_run(['python3', '-c', _REMOTE_SYNC_PY, 'write', tdir], input_text=json.dumps(payload), **ssh_kw)
+    try:
+        ssh_run(f'cd {shlex.quote(tdir)} && docker compose config -q', **ssh_kw)
+        if role == 'db' and COMPOSE_FILE in drifted:
+            g = ssh_run(f'cd {shlex.quote(tdir)} && {{\n{_DB_PGDATA_GUARD_SH}\n}}', check=False, **ssh_kw)
+            if g.get('returncode', 0) != 0: raise RuntimeError(f"DB PG_DATA_DIR guard failed on {nd}: {(g.get('stderr') or g.get('stdout') or '').strip()}")
+        if role == 'app' and 'Caddyfile' in drifted:
+            v = caddy_reload(senv, stack_dir=tdir, node=nd, validate_only=True, app_host=app_host, open_ssh=False, runner=runner)
+            if v.get('status') != 'PASS': raise RuntimeError(f"Caddyfile validation failed on {nd}: {v.get('error')}")
+    except Exception:
+        ssh_run(['python3', '-c', _REMOTE_SYNC_PY, 'restore', tdir], input_text=json.dumps(drifted), check=False, **ssh_kw)
+        raise
+    if role == 'app' and 'Caddyfile' in drifted:
+        r = caddy_reload(senv, stack_dir=tdir, node=nd, validate_only=False, app_host=app_host, open_ssh=False, runner=runner)
+        if r.get('status') != 'PASS': raise RuntimeError(f"Caddy reload failed on {nd}: {r.get('error')}")
+    if COMPOSE_FILE in drifted: ssh_run(f'cd {shlex.quote(tdir)} && {{\n{_SYNC_UP_SH}\n}}', timeout=300, **ssh_kw)
+
 # %% #c34f97f9
 def sync_stack(
     workspace:str|Path='.', # Workspace root containing `*/ease/product.yaml`
@@ -1066,7 +1094,6 @@ def sync_stack(
 )->dict:
     "Diff or sync rendered stack config (`compose.yaml`, `Caddyfile`, Alloy/obs files) to target nodes without touching `secrets/` or `.env`."
     from contextlib import nullcontext
-    from solvehetzner.infra import caddy_reload
     from solvehetzner.remote import ephemeral_ssh_access, resolve_host, ssh_run
     senv = normalize_env(env)
     if senv not in ('dev', 'prod'): raise ValueError(f"sync_stack requires env 'dev' or 'prod', got {senv!r}")
@@ -1097,20 +1124,7 @@ def sync_stack(
             any_drift = any_drift or bool(drifted)
             applied = False
             if apply and drifted:
-                payload = {f: expected[f] for f in drifted}
-                ssh_run(['python3', '-c', _REMOTE_SYNC_PY, 'write', tdir], input_text=json.dumps(payload), **ssh_kw)
-                try:
-                    ssh_run(f'cd {shlex.quote(tdir)} && docker compose config -q', **ssh_kw)
-                    if role == 'app' and 'Caddyfile' in drifted:
-                        v = caddy_reload(senv, stack_dir=tdir, node=nd, validate_only=True, app_host=app_host, open_ssh=False, runner=runner)
-                        if v.get('status') != 'PASS': raise RuntimeError(f"Caddyfile validation failed on {nd}: {v.get('error')}")
-                except Exception:
-                    ssh_run(['python3', '-c', _REMOTE_SYNC_PY, 'restore', tdir], input_text=json.dumps(drifted), check=False, **ssh_kw)
-                    raise
-                if role == 'app' and 'Caddyfile' in drifted:
-                    r = caddy_reload(senv, stack_dir=tdir, node=nd, validate_only=False, app_host=app_host, open_ssh=False, runner=runner)
-                    if r.get('status') != 'PASS': raise RuntimeError(f"Caddy reload failed on {nd}: {r.get('error')}")
-                if COMPOSE_FILE in drifted: ssh_run(f'cd {shlex.quote(tdir)} && {{\n{_SYNC_UP_SH}\n}}', **ssh_kw)
+                _apply_node_sync(senv, role, nd, tdir, expected, drifted, app_host, runner, ssh_kw)
                 applied = True
             node_results[nd] = dict(drifted=drifted, applied=applied, ok=not drifted or applied, files=files)
     return dict(env=senv, role=role, stack_dir=tdir, nodes=tgt, apply=apply, drifted=any_drift,
