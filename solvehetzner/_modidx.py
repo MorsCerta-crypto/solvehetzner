@@ -3,7 +3,7 @@
 d = { 'settings': { 'branch': 'main',
                 'lib_path': 'solvehetzner',
                 'git_url': 'https://github.com/MorsCerta-crypto/solvehetzner',
-                'doc_host': 'https://MorsCerta-crypto.github.io',
+                'doc_host': 'https://morscerta-crypto.github.io',
                 'doc_baseurl': '/solvehetzner'},
   'syms': { 'solvehetzner.cli': { 'solvehetzner.cli._to_jsonable': ('cli.html#_to_jsonable', 'solvehetzner/cli.py'),
                                   'solvehetzner.cli._format': ('cli.html#_format', 'solvehetzner/cli.py'),

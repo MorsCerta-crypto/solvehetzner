@@ -1012,9 +1012,9 @@ async def test_phase3_upgrade_hardening(tmp_path):
     assert secrets_check('local', product='core', workspace=ws, stack_dir=str(ws))['status'] == 'PASS'
     (ws / 'secrets' / 'core.env').write_text(base_env + 'EASE_PADDLE_ENVIRONMENT=live\n')
     assert secrets_check('local', product='core', workspace=ws, stack_dir=str(ws))['status'] == 'FAIL'
-    import importlib
-    if importlib.util.find_spec('ease_core.billing'):
-        from ease_core.billing import verify_signature
+    try: from ease_core.billing import verify_signature
+    except ImportError: verify_signature = None
+    if verify_signature:
         delivered = []
         pstate = PaddleMockState(webhook_url='http://core/webhooks/paddle', webhook_secret='whsec_contract',
             webhook_sender=lambda u, b, h: (delivered.append((b, h)), 200)[1])

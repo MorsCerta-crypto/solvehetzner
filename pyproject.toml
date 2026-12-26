@@ -24,6 +24,7 @@ dev = ["fastship", "ipython", "pytest>=8", "pytest-asyncio>=0.24", "respx>=0.21"
 [project.urls]
 Homepage = "https://github.com/MorsCerta-crypto/solvehetzner"
 Repository = "https://github.com/MorsCerta-crypto/solvehetzner"
+Documentation = "https://morscerta-crypto.github.io/solvehetzner/"
 
 [project.scripts]
 solvehetzner = "solvehetzner.cli:main"
