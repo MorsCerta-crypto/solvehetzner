@@ -498,7 +498,9 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert 'EASE_EMAIL_INGRESS_SECRET=' in prod_cw
     assert not (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'mailpit.env').exists() and prod_out['env'] == 'prod'
     db_comp = (db_d / 'compose.yaml').read_text()
-    assert 'ease-postgres:17@sha256:' in db_comp and 'archive_mode=on' in db_comp and 'pgvector' not in db_comp
+    assert 'image: ease-postgres:17' in db_comp and 'build:' in db_comp and 'archive_mode=on' in db_comp and 'pgvector' not in db_comp
+    assert 'FROM postgres:17@sha256:' in (db_d / 'Dockerfile').read_text() and 'pgbackrest' in (db_d / 'Dockerfile').read_text()
+    assert 'docker compose up -d --build --wait postgres' in (db_d / 'bootstrap-db.sh').read_text()
     assert './pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro' in db_comp and './pgbackrest.env' in db_comp
     assert 'repo1-s3-bucket=ease-dev-pgbackrest' in (db_d / 'pgbackrest.conf').read_text()
     assert 'PGBACKREST_REPO1_S3_KEY=ak' in (db_d / 'pgbackrest.env').read_text() and (db_d / 'systemd' / 'ease-pgbackrest-backup.timer').is_file()
@@ -920,8 +922,9 @@ def test_phase2_upgrade_hardening(tmp_path):
     dev_cf = render_stack(ws, env='dev')['caddyfile']
     assert 'ease-ai.de, www.ease-ai.de {\n  reverse_proxy website:8000 {\n    header_up Host dev.ease-ai.de\n  }\n}' in dev_cf
     db_sync = sync_stack(ws, env='prod', role='db', node='db-steuer', app_host='1.2.3.4', runner=lambda a, i, t: dict(returncode=1, stdout='', stderr=''))
-    assert db_sync['results']['db-steuer']['drifted'] == [COMPOSE_FILE, 'pgbackrest.conf']
+    assert db_sync['results']['db-steuer']['drifted'] == [COMPOSE_FILE, 'Dockerfile', 'pgbackrest.conf']
     assert '10.24.0.201:5432:5432' in db_sync['results']['db-steuer']['files'][COMPOSE_FILE]['diff']
+    assert 'FROM postgres:17@sha256:' in db_sync['results']['db-steuer']['files']['Dockerfile']['diff']
     assert 'repo1-path=/pgbackrest/db-steuer' in db_sync['results']['db-steuer']['files']['pgbackrest.conf']['diff']
     db_dir = tmp_path / 'srv_db'
     db_dir.mkdir()
@@ -933,6 +936,11 @@ def test_phase2_upgrade_hardening(tmp_path):
     with pytest.raises(RuntimeError, match='PG_DATA_DIR'):
         sync_stack(ws, env='dev', role='db', stack_dir=str(db_dir), apply=True, app_host='1.2.3.4', runner=_db_guard_ssh)
     assert (db_dir / COMPOSE_FILE).read_text() == 'old-db-compose\n'
+    db_cmds = []
+    ok_db = sync_stack(ws, env='dev', role='db', stack_dir=str(db_dir), apply=True, app_host='1.2.3.4',
+        runner=lambda a, i, t: (db_cmds.append((a[-1], t)), _sync_ssh(a, i, t))[1])
+    assert ok_db['results']['db-1']['applied'] and (db_dir / 'Dockerfile').is_file()
+    assert any('docker compose up -d --build' in c and t == 300 for c, t in db_cmds)
     from solvehetzner.local_stack import _DB_BOOTSTRAP_SH
     assert "printf 'PG_DATA_DIR=%s\\n' \"$pg_dir\" > .env && chmod 600 .env" in _DB_BOOTSTRAP_SH
     assert COMPOSE_FILE in sync_stack(ws, env='dev', role='obs', app_host='1.2.3.4', runner=lambda a, i, t: dict(returncode=1, stdout='', stderr=''))['results']['obs-1']['drifted']
