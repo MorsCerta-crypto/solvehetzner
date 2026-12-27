@@ -4,9 +4,9 @@
 
 # %% auto #0
 __all__ = ['ZITADEL_PAIR_REVISION', 'STACK_IMAGES', 'check_stack_images', 'render_alloy_config', 'discover_products',
-           'render_stack', 'render_obs_stack', 'deploy', 'deploy_history', 'rollback', 'maintenance', 'restart_service',
-           'sync_stack', 'encrypt_backup', 'decrypt_backup', 'backup_worm', 'restore_drill', 'restore_drill_local',
-           'render_sops_config', 'publish_wheel', 'normalize_pkg']
+           'render_stack', 'render_obs_stack', 'default_product_db', 'deploy', 'deploy_history', 'rollback',
+           'maintenance', 'restart_service', 'sync_stack', 'encrypt_backup', 'decrypt_backup', 'backup_worm',
+           'restore_drill', 'restore_drill_local', 'render_sops_config', 'publish_wheel', 'normalize_pkg']
 
 # %% #8d8b429d
 import base64, difflib, getpass, hashlib, io, json, os, re, shlex, struct, subprocess, time
@@ -741,6 +741,14 @@ def _compose_runner(env:str, *, remote:bool=False, node:str='app-1', app_host:st
         ssh_run(full, env=env, node=node, app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, runner=ssh_runner)
     return _ssh_exec
 
+# %% #371dbd1c
+def default_product_db(
+    product:str, # Product identifier (e.g. `steuer`, `visual-editing`, `ease-llm-relay`)
+)->str:
+    "Default PostgreSQL database name for a product ID (underscored, single `ease_` prefix)."
+    slug = product.replace('-', '_')
+    return slug if slug.startswith('ease_') else f'ease_{slug}'
+
 # %% #d5192470
 def _append_deploy_history(record:dict, *, history_path:str|Path=None, env:str='dev', remote:bool=False, node:str='app-1',
     app_host:str=None, open_ssh:bool=False, ops_token:str=None, ssh_runner=None):
@@ -759,7 +767,7 @@ def _run_pre_deploy_backup(product:str, meta:dict, *, env:str, db_name:str=None,
     backup_bucket:str=None, backup_key:str|bytes=None, backup_fn=None, allow_no_backup:bool=False, dry_run:bool=False)->str|None:
     needs_bkp = bool(meta and (meta.get('destructive') or not meta.get('rollback_compatible', True)))
     if not needs_bkp and not backup_fn and not backup_bucket: return None
-    target_db = db_name or meta.get('db_name') or f'ease_{product}'
+    target_db = db_name or meta.get('db_name') or default_product_db(product)
     if backup_fn:
         if dry_run: return f'dry-run:{target_db}'
         res = backup_fn(target_db)

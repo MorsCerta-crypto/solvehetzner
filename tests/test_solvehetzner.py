@@ -822,8 +822,12 @@ def test_phase1_upgrade_hardening(tmp_path):
     assert f'EASE_IMAGE_STEUER={d1}' in env_f.read_text()
     kw = dict(env='prod', migration_cmd=['migrate'], worker_services=['steuer-w'], rollback_compatible=False, destructive=True, runner=lambda c, e: None)
     with pytest.raises(RuntimeError, match='backup'): deploy('steuer', d2, **kw)
-    dep = deploy('steuer', d2, backup_fn=lambda db: dict(key='k1'), **kw)
-    assert dep['services'] == ['steuer', 'steuer-w'] and dep['destructive'] and not dep['rollback_compatible']
+    from solvehetzner.ops import default_product_db
+    assert (default_product_db('steuer'), default_product_db('visual-editing'), default_product_db('ease-llm-relay')) == (
+        'ease_steuer', 'ease_visual_editing', 'ease_llm_relay')
+    bkp_dbs = []
+    dep = deploy('visual-editing', d2, backup_fn=lambda db: (bkp_dbs.append(db), dict(key='k1'))[1], **kw)
+    assert bkp_dbs == ['ease_visual_editing'] and dep['services'] == ['visual-editing', 'steuer-w'] and dep['destructive'] and not dep['rollback_compatible']
     ws, seen = tmp_path / 'ws', []
     (ws / 'steuer' / 'ease').mkdir(parents=True)
     (ws / 'steuer' / 'ease' / 'product.yaml').write_text(_STEUER_YAML)
@@ -1000,6 +1004,14 @@ async def test_phase3_upgrade_hardening(tmp_path):
     bk = backup_now('all', bucket='ease-prod-worm-backups', env='prod', key=bkey, s3_client=s3,
         sql_runner=lambda sql, db: [dict(db='ease_core')], dump_fn=lambda _: b'PGDMP')
     assert bk['count'] == 2 and '/globals/' in bk['globals_backup']['key']
+    import base64
+    bkp_env = tmp_path / 'backup.env'
+    bkp_env.write_text(f"DATABASE_URL=postgresql://postgres:pw@10.24.0.200:5432/ease_core\nEASE_BACKUP_ENCRYPTION_KEY='{base64.urlsafe_b64encode(bkey).decode()}'\n")
+    seen_urls = []
+    bk_env = backup_now('ease_visual_editing', bucket='ease-dev-worm-backups', env='dev', env_file=bkp_env, retention_days=1,
+        reason='pre-deploy:visual-editing', s3_client=s3, dump_fn=lambda u: (seen_urls.append(u), b'PGDMP')[1])
+    assert seen_urls == ['postgresql://postgres:pw@10.24.0.200:5432/ease_visual_editing'] and bk_env['backups'][0]['reason'] == 'pre-deploy:visual-editing'
+    assert 'EASE_BACKUP_ENCRYPTION_KEY' not in os.environ
     coll_row = dict(db='ease_core', size_bytes=1024**3, connections=2, active=1, idle_in_tx=0, cache_hit_pct=99.0, coll_version='2.36', coll_actual='2.39')
     st = db_status(env='prod', sql_runner=lambda sql, db: [coll_row])
     assert len(st['collation_mismatches']) == 1 and not st['ok']

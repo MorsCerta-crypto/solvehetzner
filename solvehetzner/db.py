@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
 from .models import ResultList
-from .ops import backup_worm, decrypt_backup, restore_drill
+from .ops import backup_worm, decrypt_backup, default_product_db, restore_drill
 from .redact import default_redactor
 from .remote import COMPOSE_FILE, REMOTE_APP_DIR, find_product, normalize_env, ssh_run, ssh_tunnel, target_nodes
 from .storage import S3_ENDPOINTS, s3_client as _make_s3_client
@@ -431,12 +431,24 @@ def _dump_pg_globals(*, db_url:str=None, env:str='dev', node:str='db-1', open_ss
     cmd = '{ ' + _remote_pg_cmd('pg_dumpall -U postgres --globals-only') + '; } | base64 -w 0'
     return base64.b64decode((ssh_run(cmd, env=env, node=node, open_ssh=open_ssh, timeout=600, runner=ssh_runner).get('stdout') or '').strip())
 
+def _load_env_file(path:str|Path)->dict:
+    out = {}
+    for raw in Path(path).read_text(encoding='utf-8').splitlines():
+        ln = raw.strip()
+        if not ln or ln.startswith('#') or '=' not in ln: continue
+        k, v = ln.split('=', 1)
+        k, v = k.strip(), v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'): v = v[1:-1]
+        out[k] = v
+    return out
+
 # %% #db00033
 def backup_now(
     db_name:str='all', # Single database name or `'all'` for every non-template DB on `db-1`
     *, bucket:str=None, # Target WORM S3 bucket
     env:str='prod', # Target environment
     db_url:str=None, # Optional direct PostgreSQL URL (skips SSH dump)
+    env_file:str|Path=None, # Optional dotenv file (e.g. `/srv/ease/postgres/backup.env`) for local `db-1` runs
     key:str|bytes=None, # AES-256 backup encryption key
     retention_days:int=35, # WORM Object Lock retention in days
     reason:str=None, # Optional operator reason tag
@@ -445,29 +457,41 @@ def backup_now(
     include_globals:bool=True, ssh_runner=None, sql_runner=None, dry_run:bool=False,
 )->dict:
     "Create an immediate encrypted WORM backup for one database or all databases on `db-1`."
-    senv = normalize_env(env)
-    bkt = bucket or _default_worm_bucket(senv)
-    if db_name == 'all':
-        rows = _run_psql_json("SELECT datname AS db FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY datname",
-            env=senv, db_url=db_url, node=node, open_ssh=open_ssh, sql_runner=sql_runner, ssh_runner=ssh_runner)
-        dbs = [r['db'] for r in rows]
-    else: dbs = [_validate_ident(db_name, 'database')]
-    results = []
-    for db in dbs:
-        df = dump_fn or (None if db_url else (lambda _u, _db=db: _remote_pg_dump(_db, env=senv, node=node, open_ssh=open_ssh, ssh_runner=ssh_runner)))
-        url = _replace_db_name(db_url, db) if db_url else ''
-        r = backup_worm(db, bkt, db_url=url, env=senv, key=key, retention_days=retention_days,
-            endpoint_url=endpoint_url, region=region, prefix=prefix, s3_client=s3_client, dump_fn=df, dry_run=dry_run)
-        if reason: r['reason'] = reason
-        results.append(r)
-    globals_bkp = None
-    if db_name == 'all' and include_globals:
-        gdf = dump_fn or (lambda _u: _dump_pg_globals(db_url=db_url, env=senv, node=node, open_ssh=open_ssh, ssh_runner=ssh_runner))
-        globals_bkp = backup_worm('globals', bkt, db_url=db_url or '', env=senv, key=key, retention_days=retention_days,
-            endpoint_url=endpoint_url, region=region, prefix=prefix, s3_client=s3_client, dump_fn=gdf, dry_run=dry_run)
-        if reason: globals_bkp['reason'] = reason
-        results.append(globals_bkp)
-    return dict(env=senv, bucket=bkt, count=len(results), reason=reason, dry_run=dry_run, globals_backup=globals_bkp, backups=results)
+    prev_env = {}
+    if env_file is not None:
+        env_vals = _load_env_file(env_file)
+        for k, v in env_vals.items():
+            prev_env[k] = os.environ.get(k)
+            os.environ[k] = v
+        if not db_url: db_url = env_vals.get('DATABASE_URL') or None
+    try:
+        senv = normalize_env(env)
+        bkt = bucket or _default_worm_bucket(senv)
+        if db_name == 'all':
+            rows = _run_psql_json("SELECT datname AS db FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY datname",
+                env=senv, db_url=db_url, node=node, open_ssh=open_ssh, sql_runner=sql_runner, ssh_runner=ssh_runner)
+            dbs = [r['db'] for r in rows]
+        else: dbs = [_validate_ident(db_name, 'database')]
+        results = []
+        for db in dbs:
+            df = dump_fn or (None if db_url else (lambda _u, _db=db: _remote_pg_dump(_db, env=senv, node=node, open_ssh=open_ssh, ssh_runner=ssh_runner)))
+            url = _replace_db_name(db_url, db) if db_url else ''
+            r = backup_worm(db, bkt, db_url=url, env=senv, key=key, retention_days=retention_days,
+                endpoint_url=endpoint_url, region=region, prefix=prefix, s3_client=s3_client, dump_fn=df, dry_run=dry_run)
+            if reason: r['reason'] = reason
+            results.append(r)
+        globals_bkp = None
+        if db_name == 'all' and include_globals:
+            gdf = dump_fn or (lambda _u: _dump_pg_globals(db_url=db_url, env=senv, node=node, open_ssh=open_ssh, ssh_runner=ssh_runner))
+            globals_bkp = backup_worm('globals', bkt, db_url=db_url or '', env=senv, key=key, retention_days=retention_days,
+                endpoint_url=endpoint_url, region=region, prefix=prefix, s3_client=s3_client, dump_fn=gdf, dry_run=dry_run)
+            if reason: globals_bkp['reason'] = reason
+            results.append(globals_bkp)
+        return dict(env=senv, bucket=bkt, count=len(results), reason=reason, dry_run=dry_run, globals_backup=globals_bkp, backups=results)
+    finally:
+        for k, old in prev_env.items():
+            if old is None: os.environ.pop(k, None)
+            else: os.environ[k] = old
 
 def backup_verify(
     db_name:str, # Database name to verify
@@ -757,7 +781,7 @@ def _scan_risky_ddl(items:list)->list[dict]:
 
 def _resolve_prod_meta(product:str, workspace:str|Path, db_name:str=None)->dict:
     try: meta = find_product(product, workspace)
-    except Exception: meta = dict(id=product, db_name=db_name or f'ease_{product}', migration_command=[], rollback_compatible=True, destructive=False)
+    except Exception: meta = dict(id=product, db_name=db_name or default_product_db(product), migration_command=[], rollback_compatible=True, destructive=False)
     if db_name: meta = dict(meta, db_name=db_name)
     return meta
 

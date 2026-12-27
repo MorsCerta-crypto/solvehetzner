@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 import yaml
 from fastcore.script import call_parse
 from .ops import (_DEV_MAILPIT_CA_PATH, _env_host, _render_db_compose, _render_db_dockerfile, _render_pgbackrest_conf, backup_worm,
-    discover_products, normalize_pkg, render_stack, restore_drill_local)
+    default_product_db, discover_products, normalize_pkg, render_stack, restore_drill_local)
 from .remote import COMPOSE_FILE
 
 # %% #477d11a4
@@ -218,9 +218,6 @@ def _sql_ident(name:str)->str:
 # %% #96f5b1c4
 def _sql_lit(val:str)->str: return "'" + str(val).replace("'", "''") + "'"
 
-# %% #c2f4bdf2
-def _product_db_name(pid:str)->str: return 'ease_core' if pid == 'core' else f"ease_{pid.replace('-', '_')}"
-
 # %% #a2a23dcc
 def _product_roles(p:dict)->dict:
     pid, db = p['id'], p.get('database') or {}
@@ -237,7 +234,7 @@ def render_init_db_sql(products:list[dict], creds:dict)->str:
     dbs = [('zitadel', 'zitadel', [], []), ('ease_llm_relay', 'ease_llm_relay', [], [])]
     seen_dbs = {'zitadel', 'ease_llm_relay'}
     for p in products:
-        db_name, roles = _product_db_name(p['id']), _product_roles(p)
+        db_name, roles = default_product_db(p['id']), _product_roles(p)
         all_roles.update(roles.values())
         if db_name not in seen_dbs:
             seen_dbs.add(db_name)
@@ -797,7 +794,7 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
     db_host:str='postgres', s3_ep:str=None, s3_access_key:str=None, s3_secret_key:str=None, owner_issuer:str='', owner_subject:str='', surface:str='',
     sites_ip:str='', sites_cname:str=''):
     pid, roles, role_pws, is_local = p['id'], _product_roles(p), creds['role_passwords'], env == 'local'
-    db_name = _product_db_name(pid)
+    db_name = default_product_db(pid)
     auth_url, core_url = f"https://{_env_host(f'auth.{domain}', env)}", f"https://{_env_host(f'core.{domain}', env)}"
     app_url = f"https://{_env_host(p['hostname'], env)}"
     ep = s3_ep or (f"https://{_env_host(f's3.{domain}', 'local')}" if is_local else 'https://fsn1.your-objectstorage.com')
