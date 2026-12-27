@@ -398,7 +398,7 @@ def find_product(
     workspace:str|Path='.', # Workspace root containing `*/ease/product.yaml`
 )->dict:
     "Return normalized operational metadata for a product from its `ease/product.yaml` manifest."
-    from solvehetzner.ops import discover_products
+    from solvehetzner.ops import default_product_db, discover_products
     prods = discover_products(workspace, include_stopped=True, always_include_core=True)
     for p in prods:
         if p['id'] == product_id:
@@ -408,7 +408,7 @@ def find_product(
             web_cfg = raw.get('web') or {}
             workers = [f"{product_id}-{w['id']}" for w in (raw.get('workers') or []) if w.get('id')]
             return dict(id=product_id, hostname=p.get('hostname', ''), health_path=web_cfg.get('health_path') or '/health/ready',
-                db_name=db_cfg.get('name') or f'ease_{product_id}', migration_command=db_cfg.get('migration_command') or [],
+                db_name=db_cfg.get('name') or default_product_db(product_id), migration_command=db_cfg.get('migration_command') or [],
                 rollback_compatible=bool(mig_cfg.get('rollback_compatible', True)),
                 destructive=bool(mig_cfg.get('destructive', False)), worker_services=workers, manifest=p)
     raise KeyError(f"Product '{product_id}' not found under {Path(workspace).resolve()}")
