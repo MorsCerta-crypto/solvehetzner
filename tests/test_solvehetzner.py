@@ -1091,3 +1091,54 @@ async def test_phase3_upgrade_hardening(tmp_path):
         rr = rolling_reboot('prod', confirm=True, ops_token='ops-tok', sleep_fn=lambda _: None,
             runner=lambda a, i, t: dict(returncode=0, stdout='', stderr=''))
         assert rr['status'] == 'PASS' and list(rr['nodes']) == ['app-1', 'app-2']
+
+
+@pytest.mark.asyncio
+async def test_server_location_fallback_account_caddy_and_dev_mail_bootstrap(tmp_path):
+    from solvehetzner.db import SDK_SYSTEM_TABLES
+    assert 'ease_exchange_replay' in SDK_SYSTEM_TABLES
+    s1 = dict(id=1, name='ease-dev-app-1', status='running', server_type=dict(name='cx33', cores=4, memory=8),
+        location=dict(name='fsn1'), datacenter=None, public_net=dict(ipv4=dict(ip='203.0.113.10'), firewalls=[dict(firewall=10)]),
+        private_net=[dict(ip='10.24.0.10')], labels=dict(role='app'), volumes=[])
+    s2 = dict(id=2, name='ease-dev-db-1', status='running', server_type=dict(name='cx23', cores=2, memory=4),
+        location=dict(name='nbg1'), datacenter={}, public_net=dict(ipv4=None, firewalls=[dict(firewall=11)]),
+        private_net=[dict(ip='10.24.0.200')], labels=dict(role='db'), volumes=[20])
+    with respx.mock(assert_all_called=False) as rs:
+        _mock_hetzner_inventory(rs)
+        rs.get(f"{ENDPOINTS['cloud']}/servers").mock(return_value=httpx.Response(200, json=dict(servers=[s1, s2], meta=dict(pagination=dict(next_page=None)))))
+        async with HetznerApi(env='dev', token='read-tok') as api:
+            srvs = await api.compute.servers()
+            assert [r['location'] for r in srvs] == ['fsn1', 'nbg1']
+            rep = await api.privacy.audit(env='dev', buckets=[
+                dict(name='ease-worm-nbg1', location='nbg1', public_blocked=True, versioning=True, object_lock=True, worm_required=True, backup_bucket=True)])
+            assert rep.status == 'PASS' and rep.score == 100
+
+    ws = tmp_path / 'ws'
+    (ws / 'rsc' / 'ease').mkdir(parents=True)
+    (ws / 'rsc' / 'ease' / 'product.yaml').write_text(_CORE_YAML)
+    (ws / 'ease-ai-website' / 'ease').mkdir(parents=True)
+    (ws / 'ease-ai-website' / 'ease' / 'product.yaml').write_text('id: website\nhostname: ease-ai.de\nweb:\n  port: 8000\n')
+    dev_cf = render_stack(ws, env='dev')['caddyfile']
+    assert 'account.dev.ease-ai.de {\n  redir / https://core.dev.ease-ai.de/account 308\n  redir https://core.dev.ease-ai.de{uri} 308\n}' in dev_cf
+    prod_cf = render_stack(ws, env='prod', include_stopped=True)['caddyfile']
+    assert 'account.ease-ai.de {\n  redir / https://core.ease-ai.de/account 308\n  redir https://core.ease-ai.de{uri} 308\n}' in prod_cf
+    loc_stack = render_stack(ws, env='local')
+    assert 'account.local.ease-ai.de' in loc_stack['caddyfile']
+    assert 'account.local.ease-ai.de' in loc_stack['compose']['services']['caddy']['networks']['ease-internal']['aliases']
+
+    bundle = tmp_path / 'bundle'
+    prepare_remote_bootstrap(ws, bundle, env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
+    web_env = (bundle / 'app' / 'secrets' / 'dev' / 'website.env').read_text()
+    assert 'EASE_SMTP_HOST' not in web_env and 'EASE_EMAIL_PROVIDER' not in web_env
+    cw_path = bundle / 'app' / 'secrets' / 'dev' / 'core-worker.env'
+    cw_path.write_text('''EASE_EMAIL_PROVIDER=lettermint
+EASE_EMAIL_API_KEY=lm_test_key
+EASE_EMAIL_SENDER=noreply@mail.ease-ai.de
+EASE_DEV_TEST_RECIPIENT=qa@example.de
+EASE_DEV_ALLOWED_RECIPIENTS=pilot@example.de
+''')
+    prepare_remote_bootstrap(ws, bundle, env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
+    cw_after = cw_path.read_text()
+    assert 'EASE_EMAIL_PROVIDER=lettermint' in cw_after and 'EASE_EMAIL_API_KEY=lm_test_key' in cw_after
+    assert 'EASE_EMAIL_SENDER=noreply@mail.ease-ai.de' in cw_after and 'EASE_DEV_TEST_RECIPIENT=qa@example.de' in cw_after
+    assert 'EASE_DEV_ALLOWED_RECIPIENTS=pilot@example.de' in cw_after and 'EASE_SMTP_HOST' not in cw_after

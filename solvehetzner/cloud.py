@@ -28,7 +28,7 @@ async def list_servers(api)->ResultList:
     rows = []
     for s in items:
         dc = s.get('datacenter') or {}
-        loc = (dc.get('location') or {}).get('name', '') or dc.get('name', '')
+        loc = (s.get('location') or {}).get('name', '') or (dc.get('location') or {}).get('name', '') or dc.get('name', '')
         stype = s.get('server_type') or {}
         pub = ((s.get('public_net') or {}).get('ipv4') or {}).get('ip', '')
         pnet = [pn.get('ip', '') for pn in (s.get('private_net') or []) if pn.get('ip')]

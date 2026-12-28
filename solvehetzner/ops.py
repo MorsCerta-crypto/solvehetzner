@@ -376,6 +376,9 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
             blocks.append(f'{host} {{\n{tls_line}  reverse_proxy {pid}:{port}\n}}')
             if env == 'dev' and pid == 'website' and host == f'dev.{domain}':
                 blocks.append(f'{domain}, www.{domain} {{\n  reverse_proxy {pid}:{port} {{\n    header_up Host {host}\n  }}\n}}')
+        if pid == 'core':
+            acct_host = _env_host(f'account.{domain}', env)
+            blocks.append(f'{acct_host} {{\n{tls_line}  redir / https://{host}/account 308\n  redir https://{host}{{uri}} 308\n}}')
     if is_local and any(pid == 'kanzlei' for _, pid, _ in product_routes):
         blocks.append(f'{_env_host(f"sites.{domain}", env)} {{\n{tls_line}  reverse_proxy kanzlei:8000\n}}')
     elif has_custom_domains and not is_local:
@@ -588,6 +591,7 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
         routes.append(route)
         if is_local: caddy_aliases.append(route[0])
     if is_local and 'kanzlei' in rendered: caddy_aliases.append(_env_host(f'sites.{domain}', env))
+    if is_local and has_core: caddy_aliases.append(_env_host(f'account.{domain}', env))
     caddyfile = _render_caddyfile(env, auth_host, pypi_host, routes, has_custom_domains, domain, admin_mtls=use_mtls)
     compose = dict(services=services, networks={'ease-internal': dict(driver='bridge')}, volumes=volumes)
     schedules = {'legal-graph-batch': _render_legal_graph_schedule(all(p['stopped'] for p in lg_prods))} if has_lg else {}

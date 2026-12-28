@@ -670,7 +670,11 @@ def _load_or_create_creds(path:Path, products:list[dict])->dict:
 # %% #1f56e27b
 _PRESERVE_ENV_KEYS = frozenset({'OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'EASE_OIDC_CLIENT_ID',
     'EASE_OIDC_CLIENT_SECRET', 'WEBSITE_OIDC_CLIENT_ID', 'WEBSITE_OIDC_CLIENT_SECRET', 'EASE_ZITADEL_MANAGEMENT_TOKEN',
-    'EASE_OWNER_ISSUER', 'EASE_OWNER_SUBJECT', 'EASE_SURFACE', 'EASE_SITES_IP'})
+    'EASE_OWNER_ISSUER', 'EASE_OWNER_SUBJECT', 'EASE_SURFACE', 'EASE_SITES_IP', 'EASE_DEV_ALLOWED_RECIPIENTS'})
+_SMTP_KEYS = frozenset({'EASE_SMTP_HOST', 'EASE_SMTP_PORT', 'EASE_SMTP_SECURITY', 'EASE_SMTP_USERNAME', 'EASE_SMTP_PASSWORD', 'EASE_SMTP_CA_FILE'})
+_LETTERMINT_PRESERVE_KEYS = frozenset({'EASE_EMAIL_PROVIDER', 'EASE_EMAIL_API_KEY', 'LETTERMINT_API_KEY',
+    'EASE_EMAIL_SENDER', 'EASE_EMAIL_EXTERNAL_SENDER', 'EASE_EMAIL_REPLY_TO', 'EASE_EMAIL_INBOUND_DOMAIN',
+    'EASE_EMAIL_WEBHOOK_SECRET', 'EASE_EMAIL_INBOUND_WEBHOOK_SECRET', 'EASE_DEV_TEST_RECIPIENT', 'EASE_DEV_ALLOWED_RECIPIENTS'})
 
 # %% #ffd18370
 def _read_env(path:Path)->dict:
@@ -695,6 +699,10 @@ def _write_env(path:Path, data:dict):
     for k in _PRESERVE_ENV_KEYS:
         old = prev.get(k, '')
         if old and old != 'pending-bootstrap' and merged.get(k, '') in ('', 'pending-bootstrap'): merged[k] = old
+    if prev.get('EASE_EMAIL_PROVIDER') == 'lettermint' and merged.get('EASE_EMAIL_PROVIDER') == 'smtp':
+        for k in _SMTP_KEYS: merged.pop(k, None)
+        for k in _LETTERMINT_PRESERVE_KEYS:
+            if prev.get(k): merged[k] = prev[k]
     path.write_text('\n'.join(f'{k}={_fmt_env_val(v)}' for k, v in merged.items()) + '\n')
     path.chmod(0o600)
 
@@ -804,15 +812,17 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
         EASE_ACCOUNT_URL=f'{core_url}/account', OIDC_ISSUER=auth_url, EASE_OIDC_ISSUER=auth_url, EASE_ACCESS_PUBLIC_KEYS=pub_keys,
         S3_ENDPOINT_URL=ep, EASE_S3_ENDPOINT=ep, S3_BUCKET=bucket, EASE_S3_BUCKET=bucket, EASE_STORAGE_BUCKET=bucket, S3_REGION='fsn1',
         AWS_DEFAULT_REGION='fsn1', AWS_ACCESS_KEY_ID=ak, AWS_SECRET_ACCESS_KEY=sk, EASE_CLAMAV_URL='tcp://clamav:3310', CLAMAV_HOST='clamav',
-        CLAMAV_PORT='3310', EASE_SESSION_ENCRYPTION_KEY=creds['session_key'], EASE_EMAIL_REPLY_TO=f'mail@{domain}', PORT=str(p['port']))
-    if env in ('local', 'dev'):
-        mail_dom = f'local.{domain}' if is_local else f'dev.{domain}'
-        common.update(EASE_SMTP_HOST='mailpit', EASE_SMTP_PORT='1025', EASE_SMTP_SECURITY='starttls', EASE_SMTP_USERNAME='ease',
-            EASE_SMTP_PASSWORD=creds['mailpit_password'], EASE_EMAIL_PROVIDER='smtp', EASE_EMAIL_SENDER=f'noreply@{mail_dom}',
-            EASE_EMAIL_INBOUND_DOMAIN=f'reply.{mail_dom}', EASE_DEV_TEST_RECIPIENT=f'owner@{mail_dom}')
-        if not is_local: common['EASE_SMTP_CA_FILE'] = _DEV_MAILPIT_CA_PATH
-    else: common.update(EASE_EMAIL_PROVIDER='lettermint', EASE_EMAIL_SENDER=f'noreply@mail.{domain}',
-        EASE_EMAIL_EXTERNAL_SENDER=f'noreply@notify.{domain}', EASE_EMAIL_INBOUND_DOMAIN=f'reply.{domain}')
+        CLAMAV_PORT='3310', EASE_SESSION_ENCRYPTION_KEY=creds['session_key'], PORT=str(p['port']))
+    if pid != 'website':
+        common['EASE_EMAIL_REPLY_TO'] = f'mail@{domain}'
+        if env in ('local', 'dev'):
+            mail_dom = f'local.{domain}' if is_local else f'dev.{domain}'
+            common.update(EASE_SMTP_HOST='mailpit', EASE_SMTP_PORT='1025', EASE_SMTP_SECURITY='starttls', EASE_SMTP_USERNAME='ease',
+                EASE_SMTP_PASSWORD=creds['mailpit_password'], EASE_EMAIL_PROVIDER='smtp', EASE_EMAIL_SENDER=f'noreply@{mail_dom}',
+                EASE_EMAIL_INBOUND_DOMAIN=f'reply.{mail_dom}', EASE_DEV_TEST_RECIPIENT=f'owner@{mail_dom}')
+            if not is_local: common['EASE_SMTP_CA_FILE'] = _DEV_MAILPIT_CA_PATH
+        else: common.update(EASE_EMAIL_PROVIDER='lettermint', EASE_EMAIL_SENDER=f'noreply@mail.{domain}',
+            EASE_EMAIL_EXTERNAL_SENDER=f'noreply@notify.{domain}', EASE_EMAIL_INBOUND_DOMAIN=f'reply.{domain}')
     llm_tok = creds['llm_relay_tokens'][pid]
     common.update(MISTRAL_BASE_URL='http://ease-llm-relay:8095/mistral/v1', MISTRAL_API_KEY=llm_tok,
         VERTEX_AI_BASE_URL='http://ease-llm-relay:8095/vertex', VERTEX_AI_ACCESS_TOKEN=llm_tok,
@@ -904,7 +914,7 @@ def prepare_local_stack(workspace:str|Path, *, state_dir:str|Path=None, product_
     creds = _load_or_create_creds(sdir / 'credentials.json', products)
     stack = render_stack(ws, env='local', domain=domain, product_ids=product_ids, include_stopped=True, wheelhouse_url=wheelhouse_url)
     hosts = [_env_host(p['hostname'], 'local') for p in products] + [
-        _env_host(f'{sub}.{domain}', 'local') for sub in ('auth', 'mail', 's3', 'paddle', 'sites')]
+        _env_host(f'{sub}.{domain}', 'local') for sub in ('auth', 'account', 'mail', 's3', 'paddle', 'sites')]
     certs = ensure_local_certs(sdir / 'certs', hosts, domain=domain)
     (sdir / COMPOSE_FILE).write_text(yaml.safe_dump(stack['compose'], sort_keys=False))
     (sdir / 'Caddyfile').write_text(stack['caddyfile'])
