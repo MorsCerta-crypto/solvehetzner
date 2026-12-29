@@ -524,6 +524,7 @@ def bootstrap_obs(
     ntfy_base_url:str=None, # Optional public ntfy base URL (defaults to `http://{bind_ip}:2586`)
     project_name:str=None, # Single shared Bugsink project name (defaults to `ease-{env}`)
     ntfy_user:str='ease', # Self-hosted ntfy service user
+    reset_ntfy_password:bool=False, # Reset ntfy user password and return it for mobile app login
     alert_topic:str=None, # ntfy alert topic (defaults to `ease-{env}-alerts`)
     feedback_topic:str=None, # ntfy feedback topic (defaults to `ease-{env}-feedback`)
     sales_topic:str=None, # ntfy sales topic (defaults to `ease-{env}-sales`)
@@ -542,8 +543,9 @@ def bootstrap_obs(
     ntfy_base = (ntfy_base_url or f'http://{bind_ip}:2586').rstrip('/')
     cd = f'cd {shlex.quote(stack_dir)} && '
     bs_cmd = cd + 'docker compose exec -T bugsink bugsink-manage create_auth_token'
-    u, pw = shlex.quote(ntfy_user), shlex.quote(secrets.token_urlsafe(24))
-    ntfy_cmd = cd + f'docker compose up -d ntfy && docker compose exec -T -e NTFY_PASSWORD={pw} ntfy sh -lc "ntfy user add --role=admin {u} 2>/dev/null || true; ntfy token add {u}"'
+    raw_pw = secrets.token_urlsafe(24)
+    u, pw, chg = shlex.quote(ntfy_user), shlex.quote(raw_pw), (f' ntfy user change-pass {shlex.quote(ntfy_user)};' if reset_ntfy_password else '')
+    ntfy_cmd = cd + f'docker compose up -d ntfy && docker compose exec -T -e NTFY_PASSWORD={pw} ntfy sh -lc "ntfy user add --role=admin {u} 2>/dev/null || true;{chg} ntfy token add {u}"'
     if dry_run: return dict(env=senv, project=proj, bugsink_url=bugsink_url or f'http://{bind_ip}:8000',
         ntfy_base_url=ntfy_base, commands=dict(bugsink_token=bs_cmd, ntfy_token=ntfy_cmd), status='DRY_RUN', dry_run=True)
     ssh_kw = dict(env=senv, node='obs-1', app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, runner=runner)
@@ -563,7 +565,9 @@ def bootstrap_obs(
     m = re.search(r'tk_[A-Za-z0-9]+', nout)
     if not m: raise RuntimeError('ntfy token add returned no access token')
     auth = _ntfy_auth_query(m.group(0))
-    return dict(env=senv, project=proj, sentry_dsn=dsn, bugsink_token=btok, ntfy_user=ntfy_user,
+    res = dict(env=senv, project=proj, sentry_dsn=dsn, bugsink_token=btok, ntfy_user=ntfy_user,
         alert_ntfy_url=f'{ntfy_base}/{a_topic}?auth={auth}', ease_ntfy_url=f'{ntfy_base}/{f_topic}?auth={auth}',
         sales_ntfy_url=f'{ntfy_base}/{s_topic}?auth={auth}', status='PASS', dry_run=False)
+    if reset_ntfy_password: res['ntfy_password'] = raw_pw
+    return res
 

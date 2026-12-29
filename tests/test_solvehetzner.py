@@ -1209,7 +1209,9 @@ def test_obs_ntfy_service_and_bootstrap_obs(tmp_path, monkeypatch):
         rs.get('http://127.0.0.1:18000/api/canonical/0/projects/1/').mock(
             return_value=httpx.Response(200, json=dict(id=1, name='ease-dev', dsn='http://key@127.0.0.1:18000/1')))
         res = bootstrap_obs('dev', runner=_fake_ssh)
-    assert res['status'] == 'PASS' and res['sentry_dsn'] == 'http://key@10.24.0.250:8000/1'
+        res_pw = bootstrap_obs('dev', runner=_fake_ssh, reset_ntfy_password=True)
+    assert res['status'] == 'PASS' and res['sentry_dsn'] == 'http://key@10.24.0.250:8000/1' and 'ntfy_password' not in res
+    assert res_pw['ntfy_password'] and 'ntfy user change-pass ease' in bootstrap_obs('dev', dry_run=True, reset_ntfy_password=True)['commands']['ntfy_token']
     assert res['bugsink_token'] == 'bs_tok_123'
     exp_auth = base64.urlsafe_b64encode(b'Bearer tk_abc123XYZ').decode('ascii').rstrip('=')
     assert res['alert_ntfy_url'] == f'http://10.24.0.250:2586/ease-dev-alerts?auth={exp_auth}'

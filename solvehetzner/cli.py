@@ -279,6 +279,7 @@ def main(
     workspace:str='.', # Workspace root containing `*/ease/product.yaml`
     firewall_name:str=None, # Explicit Hetzner firewall name (`fw-clean-ssh`)
     ntfy_url:str=None, # Explicit ntfy webhook URL (`drill alert`)
+    reset_ntfy_password:bool=False, # Reset ntfy user password for mobile app login (`obs bootstrap`)
     keep_last:int=None, # Digests to keep per product (`infra docker-prune`)
     target_major:int=None, # Target PostgreSQL major version (`db upgrade-preflight`)
     allow_major_jump:bool=False, # Allow skipping Zitadel major versions (`ops upgrade-zitadel`)
