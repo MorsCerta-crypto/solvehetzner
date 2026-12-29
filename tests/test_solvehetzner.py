@@ -338,7 +338,11 @@ def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
     core_env = dict(ln.split('=', 1) for ln in (sdir / 'env' / 'core.env').read_text().splitlines() if '=' in ln)
     cw_env = dict(ln.split('=', 1) for ln in (sdir / 'env' / 'core-worker.env').read_text().splitlines() if '=' in ln)
     assert core_env['EASE_PADDLE_ENVIRONMENT'] == 'sandbox' and core_env['EASE_PADDLE_API_BASE_URL'] == 'http://paddle-mock:8091'
-    assert core_env['EASE_EMAIL_REPLY_TO'] == 'mail@ease-ai.de' and cw_env['EASE_EMAIL_REPLY_TO'] == 'mail@ease-ai.de'
+    assert core_env['EASE_EMAIL_REPLY_TO'] == 'support@ease-ai.de' and cw_env['EASE_EMAIL_REPLY_TO'] == 'support@ease-ai.de'
+    assert core_env['EASE_METRICS_TOKEN'] and cw_env['EASE_METRICS_TOKEN'] == core_env['EASE_METRICS_TOKEN']
+    assert 'respond /metrics 404' in (sdir / 'Caddyfile').read_text()
+    alloy_txt = (sdir / 'config.alloy').read_text()
+    assert 'prometheus.scrape "products"' in alloy_txt and '"__address__" = "core:8000"' in alloy_txt and 'sys.env("EASE_METRICS_TOKEN")' in alloy_txt
     assert "'contact:submit'" in (sdir / 'bootstrap' / 'bootstrap_core.py').read_text()
     assert core_env['EASE_PADDLE_JS_URL'] == 'https://paddle.local.ease-ai.de/paddle/v2/paddle.js'
     assert cw_env['EASE_PADDLE_API_BASE_URL'] == 'http://paddle-mock:8091' and 'EASE_PADDLE_JS_URL' not in cw_env
@@ -579,21 +583,30 @@ def test_obs_stack_alloy_and_backup_heartbeat(tmp_path):
     for name in ('loki', 'victoriametrics', 'bugsink', 'uptime-kuma', 'grafana'): assert name in svcs
     assert svcs['loki']['ports'] == ['10.24.0.250:3100:3100']
     assert svcs['victoriametrics']['ports'] == ['10.24.0.250:8428:8428']
+    assert '--retentionPeriod=180d' in svcs['victoriametrics']['command']
     assert svcs['bugsink']['ports'] == ['10.24.0.250:8000:8000']
     assert svcs['grafana']['ports'] == ['127.0.0.1:3000:3000'] and svcs['uptime-kuma']['ports'] == ['10.24.0.250:3001:3001']
     assert 'environment' not in svcs['grafana']
     assert '${ALERT_NTFY_URL}' in obs['grafana']['alerting/contact_points.yaml'] and 'ease-ntfy' in obs['grafana']['alerting/policies.yaml']
     assert 'datasources/ease.yaml' in obs['grafana'] and 'alerting/policies.yaml' in obs['grafana']
+    assert 'dashboards/ease.yaml' in obs['grafana'] and 'dashboards/json/product-usage-health.json' in obs['grafana']
+    dash = json.loads(obs['grafana']['dashboards/json/product-usage-health.json'])
+    assert dash['uid'] == 'ease-product-usage' and len(dash['panels']) == 4
+    from solvehetzner.observability import METRIC_PRESETS
+    assert {'product_requests', 'usage_events', 'product_latency_p95'} <= set(METRIC_PRESETS)
     rules = yaml.safe_load(obs['grafana']['alerting/rules.yaml'])['groups'][0]['rules']
     assert {r['uid'] for r in rules} == {'host-disk-high', 'host-memory-high', 'http-5xx-rate-high', 'container-restarts',
         'log-error-spike', 'llm-budget-70', 'llm-budget-85', 'llm-rate-limit-spike'}
     assert any(c['type'] == 'http' and c['url'] == 'https://legal.ease-ai.de/health/ready' for c in obs['uptime_checks'])
     assert any(c['type'] == 'push' and 'backup-worm' in c['name'] for c in obs['uptime_checks'])
     assert 'loki.process "redact"' in obs['app_alloy'] and 'replace    = "[redacted]"' in obs['app_alloy'] and '${1}' not in obs['app_alloy']
-    assert 'prometheus.exporter.unix' in obs['app_alloy']
+    assert 'prometheus.exporter.unix' in obs['app_alloy'] and 'prometheus.scrape "products"' in obs['app_alloy']
     assert 'prometheus.exporter.postgres' not in obs['app_alloy'] and 'prometheus.exporter.postgres' in obs['db_alloy']
     assert render_alloy_config(include_postgres=True) == obs['db_alloy']
-    assert render_stack(ws, env='prod')['compose']['services']['legal']['labels'] == {'ease.product': 'legal', 'ease.env': 'prod', 'ease.service': 'legal'}
+    prod_stack = render_stack(ws, env='prod')
+    assert prod_stack['compose']['services']['legal']['labels'] == {'ease.product': 'legal', 'ease.env': 'prod', 'ease.service': 'legal'}
+    assert 'respond /metrics 404' in prod_stack['caddyfile']
+    assert 'EASE_METRICS_TOKEN' in prod_stack['compose']['services']['alloy']['environment']
 
     key_b64, s3 = base64.urlsafe_b64encode(os.urandom(32)).decode('ascii'), _FakeS3()
     with respx.mock(assert_all_called=False) as rs:
@@ -939,7 +952,7 @@ def test_phase2_upgrade_hardening(tmp_path):
     (ws / 'ease-ai-website' / 'ease').mkdir(parents=True)
     (ws / 'ease-ai-website' / 'ease' / 'product.yaml').write_text('id: website\nhostname: ease-ai.de\nweb:\n  port: 8000\n')
     dev_cf = render_stack(ws, env='dev')['caddyfile']
-    assert 'ease-ai.de, www.ease-ai.de {\n  reverse_proxy website:8000 {\n    header_up Host dev.ease-ai.de\n  }\n}' in dev_cf
+    assert 'ease-ai.de, www.ease-ai.de {\n  respond /metrics 404\n  reverse_proxy website:8000 {\n    header_up Host dev.ease-ai.de\n  }\n}' in dev_cf
     db_sync = sync_stack(ws, env='prod', role='db', node='db-steuer', app_host='1.2.3.4', runner=lambda a, i, t: dict(returncode=1, stdout='', stderr=''))
     assert db_sync['results']['db-steuer']['drifted'] == [COMPOSE_FILE, 'Dockerfile', 'pgbackrest.conf']
     assert 'listen_addresses=10.24.0.201,127.0.0.1' in db_sync['results']['db-steuer']['files'][COMPOSE_FILE]['diff']

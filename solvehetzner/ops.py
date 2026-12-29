@@ -209,9 +209,13 @@ def _render_db_compose(db_host:str='10.24.0.200', *, pitr:bool=True, max_connect
     return dict(services=dict(postgres=svc))
 
 # %% #8137b222
-def render_alloy_config(*, include_postgres:bool=False)->str:
-    "Render Grafana Alloy config with container labels, PII redaction, host metrics, and optional PostgreSQL exporter."
-    return _ALLOY_CFG + _ALLOY_POSTGRES_CFG if include_postgres else _ALLOY_CFG
+def render_alloy_config(*, include_postgres:bool=False, products:list[dict]=None)->str:
+    "Render Grafana Alloy config with container labels, PII redaction, host/product metrics, and optional PostgreSQL exporter."
+    cfg = _ALLOY_CFG
+    if products:
+        targets = ', '.join(f'{{"__address__" = "{p["id"]}:{p["port"]}", "product" = "{p["id"]}"}}' for p in products)
+        cfg += f'\nprometheus.scrape "products" {{\n  targets      = [{targets}]\n  bearer_token = sys.env("EASE_METRICS_TOKEN")\n  forward_to   = [prometheus.remote_write.hetzner.receiver]\n}}\n'
+    return cfg + _ALLOY_POSTGRES_CFG if include_postgres else cfg
 
 # %% #729d3d31
 def _image_env_var(product:str)->str: return f"EASE_IMAGE_{re.sub(r'[^A-Za-z0-9]+', '_', product).upper()}"
@@ -376,11 +380,11 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
         if pid == 'core' and admin_mtls:
             mtls_tls = f'  tls{" /certs/leaf.pem /certs/leaf.key" if is_local else ""} {{\n    client_auth {{\n      mode verify_if_given\n      trust_pool file {{\n        pem_file {_ADMIN_CA_CADDY_PATH}\n      }}\n    }}\n  }}\n'
             gate = '  @admin_unauth {\n    path /admin /admin/*\n    not expression `{tls_client_subject} != null && {tls_client_subject} != ""`\n  }\n  respond @admin_unauth 404\n'
-            blocks.append(f'{host} {{\n{mtls_tls}{gate}  reverse_proxy {pid}:{port}\n}}')
+            blocks.append(f'{host} {{\n{mtls_tls}{gate}  respond /metrics 404\n  reverse_proxy {pid}:{port}\n}}')
         else:
-            blocks.append(f'{host} {{\n{tls_line}  reverse_proxy {pid}:{port}\n}}')
+            blocks.append(f'{host} {{\n{tls_line}  respond /metrics 404\n  reverse_proxy {pid}:{port}\n}}')
             if env == 'dev' and pid == 'website' and host == f'dev.{domain}':
-                blocks.append(f'{domain}, www.{domain} {{\n  reverse_proxy {pid}:{port} {{\n    header_up Host {host}\n  }}\n}}')
+                blocks.append(f'{domain}, www.{domain} {{\n  respond /metrics 404\n  reverse_proxy {pid}:{port} {{\n    header_up Host {host}\n  }}\n}}')
         if pid == 'core':
             acct_host = _env_host(f'account.{domain}', env)
             blocks.append(f'{acct_host} {{\n{tls_line}  redir / https://{host}/account 308\n  redir https://{host}{{uri}} 308\n}}')
@@ -494,7 +498,8 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
     alloy = dict(image=imgs['alloy'], restart='unless-stopped', profiles=['obs', 'all'],
         volumes=['./config.alloy:/etc/alloy/config.alloy:ro', '/var/run/docker.sock:/var/run/docker.sock:ro'],
         environment=dict(HETZNER_LOKI_PUSH_URL='${HETZNER_LOKI_PUSH_URL:-http://loki:3100/loki/api/v1/push}',
-            HETZNER_METRICS_PUSH_URL='${HETZNER_METRICS_PUSH_URL:-http://victoriametrics:8428/api/v1/write}'),
+            HETZNER_METRICS_PUSH_URL='${HETZNER_METRICS_PUSH_URL:-http://victoriametrics:8428/api/v1/write}',
+            EASE_METRICS_TOKEN='${EASE_METRICS_TOKEN:-}'),
         networks=['ease-internal'])
     loki = dict(image=imgs['loki'], restart='unless-stopped', profiles=['obs', 'all'],
         command=['-config.file=/etc/loki/local-config.yaml'], volumes=['loki_data:/loki'], networks=['ease-internal'])
@@ -601,7 +606,7 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
     caddyfile = _render_caddyfile(env, auth_host, pypi_host, routes, has_custom_domains, domain, admin_mtls=use_mtls)
     compose = dict(services=services, networks={'ease-internal': dict(driver='bridge')}, volumes=volumes)
     schedules = {'legal-graph-batch': _render_legal_graph_schedule(all(p['stopped'] for p in lg_prods))} if has_lg else {}
-    return dict(env=env, products=rendered, compose=compose, caddyfile=caddyfile, alloy=render_alloy_config(),
+    return dict(env=env, products=rendered, compose=compose, caddyfile=caddyfile, alloy=render_alloy_config(products=products),
         pypi_proxy=pkg_files('solvehetzner').joinpath('pypi_proxy.py').read_text(), schedules=schedules)
 
 # %% #1693fc21
@@ -637,8 +642,28 @@ def _render_grafana_provisioning()->dict:
         _grafana_alert_rule('llm-rate-limit-spike', 'LLM relay rate-limit spike', ds_uid='victoriametrics', threshold=5, for_dur='2m', severity='warning',
             expr='sum by (provider) (increase(ease_llm_relay_rate_limited_total[5m]))')]
     grp = dict(apiVersion=1, groups=[dict(orgId=1, name='ease-baseline', folder='EASE', interval='1m', rules=rules)])
-    files = {'datasources/ease.yaml': ds, 'alerting/contact_points.yaml': cp, 'alerting/policies.yaml': pol, 'alerting/rules.yaml': grp}
-    return {k: yaml.safe_dump(v, sort_keys=False) for k, v in files.items()}
+    dash_prov = dict(apiVersion=1, providers=[dict(name='EASE', orgId=1, folder='EASE', type='file',
+        options=dict(path='/etc/grafana/provisioning/dashboards/json'))])
+    files = {'datasources/ease.yaml': ds, 'alerting/contact_points.yaml': cp, 'alerting/policies.yaml': pol,
+        'alerting/rules.yaml': grp, 'dashboards/ease.yaml': dash_prov}
+    out = {k: yaml.safe_dump(v, sort_keys=False) for k, v in files.items()}
+    out['dashboards/json/product-usage-health.json'] = json.dumps(_grafana_usage_dashboard(), indent=2) + '\n'
+    return out
+
+def _grafana_usage_dashboard()->dict:
+    ds = dict(type='prometheus', uid='victoriametrics')
+    def _panel(pid, title, targets, x, y):
+        return dict(id=pid, type='timeseries', title=title, datasource=ds, gridPos=dict(h=8, w=12, x=x, y=y),
+            targets=[dict(refId=chr(65+i), datasource=ds, expr=e, legendFormat=l) for i, (e, l) in enumerate(targets)])
+    panels = [
+        _panel(1, 'HTTP Requests / s by Product & Route', [('sum by (product, route) (rate(ease_http_requests_total[5m]))', '{{product}} {{route}}')], 0, 0),
+        _panel(2, 'HTTP Error Rate (4xx/5xx) by Product', [('sum by (product, status_class) (rate(ease_http_requests_total{status_class=~"4xx|5xx"}[5m]))', '{{product}} {{status_class}}')], 12, 0),
+        _panel(3, 'HTTP Latency P50 & P95 (s)', [
+            ('histogram_quantile(0.50, sum by (product, le) (rate(ease_http_request_duration_seconds_bucket[5m])))', '{{product}} p50'),
+            ('histogram_quantile(0.95, sum by (product, le) (rate(ease_http_request_duration_seconds_bucket[5m])))', '{{product}} p95')], 0, 8),
+        _panel(4, 'Usage Events (24h) by Product & Event', [('sum by (product, event, outcome) (increase(ease_usage_events_total[24h]))', '{{product}} {{event}} ({{outcome}})')], 12, 8)]
+    return dict(uid='ease-product-usage', title='EASE Product Usage & Health', schemaVersion=39, version=1,
+        refresh='30s', time={'from': 'now-24h', 'to': 'now'}, panels=panels)
 
 # %% #fc508321
 def render_obs_stack(workspace:str|Path, *, env:str='prod', bind_ip:str='10.24.0.250', product_ids:set[str]=None,
@@ -649,7 +674,7 @@ def render_obs_stack(workspace:str|Path, *, env:str='prod', bind_ip:str='10.24.0
         return dict(image=image, restart='unless-stopped', ports=[port], volumes=vols, networks=['obs-internal'], **kw)
     svcs = {'loki': _svc(STACK_IMAGES['loki'], f'{bind_ip}:3100:3100', ['loki_data:/loki'], command=['-config.file=/etc/loki/local-config.yaml']),
         'victoriametrics': _svc(STACK_IMAGES['victoriametrics'], f'{bind_ip}:8428:8428', ['vm_data:/storage'],
-            command=['--storageDataPath=/storage', '--retentionPeriod=30d']),
+            command=['--storageDataPath=/storage', '--retentionPeriod=180d']),
         'bugsink': _svc(STACK_IMAGES['bugsink'], f'{bind_ip}:8000:8000', ['bugsink_data:/data'], env_file=[f'./secrets/{env}/bugsink.env']),
         'uptime-kuma': _svc(STACK_IMAGES['uptime_kuma'], f'{bind_ip}:3001:3001', ['uptime_kuma_data:/app/data']),
         'grafana': _svc(STACK_IMAGES['grafana'], '127.0.0.1:3000:3000',
@@ -661,7 +686,7 @@ def render_obs_stack(workspace:str|Path, *, env:str='prod', bind_ip:str='10.24.0
     checks.append(dict(name=f'backup-worm ({env})', type='push', interval=86400, maxretries=1))
     compose = dict(services=svcs, networks={'obs-internal': dict(driver='bridge')}, volumes=vols)
     return dict(env=env, products=[p['id'] for p in products], compose=compose, grafana=_render_grafana_provisioning(),
-        uptime_checks=checks, app_alloy=render_alloy_config(include_postgres=False), db_alloy=render_alloy_config(include_postgres=True))
+        uptime_checks=checks, app_alloy=render_alloy_config(include_postgres=False, products=products), db_alloy=render_alloy_config(include_postgres=True))
 
 # %% #d2ddf9a9
 def _poll_health(hc, health_url:str, *, retries:int=3, backoff:float=0.5, sleep_fn=time.sleep):

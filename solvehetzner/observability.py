@@ -68,7 +68,10 @@ METRIC_PRESETS = dict(disk_pct='100 * (1 - node_filesystem_avail_bytes{mountpoin
     mem_pct='100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)',
     cpu_pct='100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])))',
     pg_connections='sum by (datname) (pg_stat_activity_count)', llm_budget_ratio='ease_llm_relay_budget_ratio',
-    llm_rate_limited_5m='sum by (provider) (increase(ease_llm_relay_rate_limited_total[5m]))')
+    llm_rate_limited_5m='sum by (provider) (increase(ease_llm_relay_rate_limited_total[5m]))',
+    product_requests='sum by (product) (rate(ease_http_requests_total[5m]))',
+    usage_events='sum by (product, event, outcome) (increase(ease_usage_events_total[24h]))',
+    product_latency_p95='histogram_quantile(0.95, sum by (product, le) (rate(ease_http_request_duration_seconds_bucket[5m])))')
 
 # %% #o0000014
 def _fmt_labels(metric:dict)->str:

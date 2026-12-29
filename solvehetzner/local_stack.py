@@ -644,6 +644,7 @@ def _load_or_create_creds(path:Path, products:list[dict])->dict:
     _ensure('steuer_master_key', lambda: base64.urlsafe_b64encode(os.urandom(32)).decode('ascii'))
     _ensure('widget_encryption_key', lambda: base64.urlsafe_b64encode(os.urandom(32)).decode('ascii'))
     _ensure('ingest_secret', lambda: secrets.token_hex(24))
+    _ensure('metrics_token', lambda: secrets.token_hex(24))
     _ensure('mailpit_password', lambda: secrets.token_hex(12))
     _ensure('greenmail_password', lambda: secrets.token_hex(12))
     _ensure('paddle_api_key', lambda: f'pdl_sdbx_apikey_{secrets.token_hex(16)}')
@@ -812,9 +813,9 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
         EASE_ACCOUNT_URL=f'{core_url}/account', OIDC_ISSUER=auth_url, EASE_OIDC_ISSUER=auth_url, EASE_ACCESS_PUBLIC_KEYS=pub_keys,
         S3_ENDPOINT_URL=ep, EASE_S3_ENDPOINT=ep, S3_BUCKET=bucket, EASE_S3_BUCKET=bucket, EASE_STORAGE_BUCKET=bucket, S3_REGION='fsn1',
         AWS_DEFAULT_REGION='fsn1', AWS_ACCESS_KEY_ID=ak, AWS_SECRET_ACCESS_KEY=sk, EASE_CLAMAV_URL='tcp://clamav:3310', CLAMAV_HOST='clamav',
-        CLAMAV_PORT='3310', EASE_SESSION_ENCRYPTION_KEY=creds['session_key'], PORT=str(p['port']))
+        CLAMAV_PORT='3310', EASE_SESSION_ENCRYPTION_KEY=creds['session_key'], EASE_METRICS_TOKEN=creds['metrics_token'], PORT=str(p['port']))
     if pid != 'website':
-        common['EASE_EMAIL_REPLY_TO'] = f'mail@{domain}'
+        common['EASE_EMAIL_REPLY_TO'] = f'support@{domain}'
         if env in ('local', 'dev'):
             mail_dom = f'local.{domain}' if is_local else f'dev.{domain}'
             common.update(EASE_SMTP_HOST='mailpit', EASE_SMTP_PORT='1025', EASE_SMTP_SECURITY='starttls', EASE_SMTP_USERNAME='ease',
