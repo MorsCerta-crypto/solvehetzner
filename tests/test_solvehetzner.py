@@ -1147,10 +1147,12 @@ async def test_server_location_fallback_account_caddy_and_dev_mail_bootstrap(tmp
     (ws / 'ease-ai-website' / 'ease' / 'product.yaml').write_text('id: website\nhostname: ease-ai.de\nweb:\n  port: 8000\n')
     dev_cf = render_stack(ws, env='dev')['caddyfile']
     assert 'account.dev.ease-ai.de {\n  redir / https://core.dev.ease-ai.de/account 308\n  redir https://core.dev.ease-ai.de{uri} 308\n}' in dev_cf
+    assert 'ntfy.dev.ease-ai.de {\n  reverse_proxy http://10.24.0.250:2586\n}' in dev_cf
     prod_cf = render_stack(ws, env='prod', include_stopped=True)['caddyfile']
     assert 'account.ease-ai.de {\n  redir / https://core.ease-ai.de/account 308\n  redir https://core.ease-ai.de{uri} 308\n}' in prod_cf
+    assert 'ntfy.ease-ai.de {\n  reverse_proxy http://10.24.0.250:2586\n}' in prod_cf
     loc_stack = render_stack(ws, env='local')
-    assert 'account.local.ease-ai.de' in loc_stack['caddyfile']
+    assert 'account.local.ease-ai.de' in loc_stack['caddyfile'] and 'ntfy.local.ease-ai.de' not in loc_stack['caddyfile']
     assert 'account.local.ease-ai.de' in loc_stack['compose']['services']['caddy']['networks']['ease-internal']['aliases']
 
     bundle = tmp_path / 'bundle'
@@ -1184,6 +1186,8 @@ def test_obs_ntfy_service_and_bootstrap_obs(tmp_path, monkeypatch):
     obs = render_obs_stack(ws, env='prod', include_stopped=True)
     ntfy_svc = obs['compose']['services']['ntfy']
     assert '@sha256:' in ntfy_svc['image'] and ntfy_svc['environment']['NTFY_AUTH_DEFAULT_ACCESS'] == 'deny-all'
+    assert ntfy_svc['environment']['NTFY_BASE_URL'] == 'https://ntfy.ease-ai.de'
+    assert ntfy_svc['environment']['NTFY_UPSTREAM_BASE_URL'] == 'https://ntfy.sh'
     assert 'ntfy_data' in obs['compose']['volumes']
     dry = bootstrap_obs('dev', dry_run=True)
     assert dry['status'] == 'DRY_RUN' and dry['project'] == 'ease-dev' and 'ntfy token add' in dry['commands']['ntfy_token']
@@ -1210,3 +1214,4 @@ def test_obs_ntfy_service_and_bootstrap_obs(tmp_path, monkeypatch):
     exp_auth = base64.urlsafe_b64encode(b'Bearer tk_abc123XYZ').decode('ascii').rstrip('=')
     assert res['alert_ntfy_url'] == f'http://10.24.0.250:2586/ease-dev-alerts?auth={exp_auth}'
     assert res['ease_ntfy_url'] == f'http://10.24.0.250:2586/ease-dev-feedback?auth={exp_auth}'
+    assert res['sales_ntfy_url'] == f'http://10.24.0.250:2586/ease-dev-sales?auth={exp_auth}'

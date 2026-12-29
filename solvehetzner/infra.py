@@ -526,6 +526,7 @@ def bootstrap_obs(
     ntfy_user:str='ease', # Self-hosted ntfy service user
     alert_topic:str=None, # ntfy alert topic (defaults to `ease-{env}-alerts`)
     feedback_topic:str=None, # ntfy feedback topic (defaults to `ease-{env}-feedback`)
+    sales_topic:str=None, # ntfy sales topic (defaults to `ease-{env}-sales`)
     stack_dir:str=REMOTE_OBS_DIR, # Compose directory on `obs-1`
     app_host:str=None, # Optional explicit SSH jump host
     open_ssh:bool=False, # Temporarily open Hetzner SSH firewall rule
@@ -537,7 +538,7 @@ def bootstrap_obs(
     "Idempotently bootstrap one shared Bugsink project (`SENTRY_DSN`) and self-hosted `ntfy` token URLs on `obs-1`."
     senv = normalize_env(env)
     proj = project_name or f'ease-{senv}'
-    a_topic, f_topic = alert_topic or f'ease-{senv}-alerts', feedback_topic or f'ease-{senv}-feedback'
+    a_topic, f_topic, s_topic = alert_topic or f'ease-{senv}-alerts', feedback_topic or f'ease-{senv}-feedback', sales_topic or f'ease-{senv}-sales'
     ntfy_base = (ntfy_base_url or f'http://{bind_ip}:2586').rstrip('/')
     cd = f'cd {shlex.quote(stack_dir)} && '
     bs_cmd = cd + 'docker compose exec -T bugsink bugsink-manage create_auth_token'
@@ -564,5 +565,5 @@ def bootstrap_obs(
     auth = _ntfy_auth_query(m.group(0))
     return dict(env=senv, project=proj, sentry_dsn=dsn, bugsink_token=btok, ntfy_user=ntfy_user,
         alert_ntfy_url=f'{ntfy_base}/{a_topic}?auth={auth}', ease_ntfy_url=f'{ntfy_base}/{f_topic}?auth={auth}',
-        status='PASS', dry_run=False)
+        sales_ntfy_url=f'{ntfy_base}/{s_topic}?auth={auth}', status='PASS', dry_run=False)
 

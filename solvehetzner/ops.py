@@ -365,7 +365,7 @@ def _local_backing_services(ws:Path, env_dir:str, wh_url:str, auth_host:str, cor
 # %% #46267201
 _ADMIN_CA_CADDY_PATH = '/etc/caddy/admin-ca.pem'
 
-def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list, has_custom_domains:bool, domain:str, admin_mtls:bool=False)->str:
+def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list, has_custom_domains:bool, domain:str, admin_mtls:bool=False, obs_ip:str='10.24.0.250')->str:
     is_local = env == 'local'
     tls_line = '  tls /certs/leaf.pem /certs/leaf.key\n' if is_local else ''
     blocks = []
@@ -377,6 +377,7 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
         blocks.append(f'{_env_host(f"paddle.{domain}", env)} {{\n{tls_line}  reverse_proxy paddle-mock:8091\n}}')
     else:
         blocks.append(f'{pypi_host} {{\n  basic_auth {{\n    {{$PYPI_USER}} {{$PYPI_HASH}}\n  }}\n  reverse_proxy pypi-proxy:8080 {{\n    header_up -Authorization\n  }}\n}}')
+        blocks.append(f'{_env_host(f"ntfy.{domain}", env)} {{\n  reverse_proxy http://{obs_ip}:2586\n}}')
     for host, pid, port in product_routes:
         if pid == 'core' and admin_mtls:
             mtls_tls = f'  tls{" /certs/leaf.pem /certs/leaf.key" if is_local else ""} {{\n    client_auth {{\n      mode verify_if_given\n      trust_pool file {{\n        pem_file {_ADMIN_CA_CADDY_PATH}\n      }}\n    }}\n  }}\n'
@@ -580,7 +581,8 @@ WantedBy=timers.target
 
 # %% #4c6132cb
 def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/morscerta-crypto', domain:str='ease-ai.de',
-    pypi_host:str='pypi.ease-ai.de', product_ids:set[str]=None, include_stopped:bool=None, wheelhouse_url:str=None, admin_mtls:bool=None, image_overrides:dict=None)->dict:
+    pypi_host:str='pypi.ease-ai.de', product_ids:set[str]=None, include_stopped:bool=None, wheelhouse_url:str=None, admin_mtls:bool=None,
+    image_overrides:dict=None, obs_ip:str='10.24.0.250')->dict:
     "Render Docker Compose, Caddyfile, and Grafana Alloy config from */ease/product.yaml for Hetzner or local Compose-Run."
     ws, is_local = Path(workspace), env == 'local'
     if include_stopped is None: include_stopped = (env != 'prod') or bool(product_ids)
@@ -605,7 +607,7 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
         if is_local: caddy_aliases.append(route[0])
     if is_local and 'kanzlei' in rendered: caddy_aliases.append(_env_host(f'sites.{domain}', env))
     if is_local and has_core: caddy_aliases.append(_env_host(f'account.{domain}', env))
-    caddyfile = _render_caddyfile(env, auth_host, pypi_host, routes, has_custom_domains, domain, admin_mtls=use_mtls)
+    caddyfile = _render_caddyfile(env, auth_host, pypi_host, routes, has_custom_domains, domain, admin_mtls=use_mtls, obs_ip=obs_ip)
     compose = dict(services=services, networks={'ease-internal': dict(driver='bridge')}, volumes=volumes)
     schedules = {'legal-graph-batch': _render_legal_graph_schedule(all(p['stopped'] for p in lg_prods))} if has_lg else {}
     return dict(env=env, products=rendered, compose=compose, caddyfile=caddyfile, alloy=render_alloy_config(products=products),
@@ -668,7 +670,7 @@ def _grafana_usage_dashboard()->dict:
         refresh='30s', time={'from': 'now-24h', 'to': 'now'}, panels=panels)
 
 # %% #fc508321
-def render_obs_stack(workspace:str|Path, *, env:str='prod', bind_ip:str='10.24.0.250', product_ids:set[str]=None,
+def render_obs_stack(workspace:str|Path, *, env:str='prod', bind_ip:str='10.24.0.250', domain:str='ease-ai.de', product_ids:set[str]=None,
     include_stopped:bool=False)->dict:
     "Render the dedicated nbg1 obs-1 Compose stack (Loki, VictoriaMetrics, Bugsink, Uptime Kuma, Grafana ntfy) and Uptime checks."
     products = discover_products(workspace, product_ids=product_ids, include_stopped=include_stopped)
@@ -681,7 +683,8 @@ def render_obs_stack(workspace:str|Path, *, env:str='prod', bind_ip:str='10.24.0
         'uptime-kuma': _svc(STACK_IMAGES['uptime_kuma'], f'{bind_ip}:3001:3001', ['uptime_kuma_data:/app/data']),
         'ntfy': _svc(STACK_IMAGES['ntfy'], f'{bind_ip}:2586:80', ['ntfy_data:/var/lib/ntfy'], command=['serve'],
             environment=dict(NTFY_AUTH_FILE='/var/lib/ntfy/user.db', NTFY_AUTH_DEFAULT_ACCESS='deny-all',
-                NTFY_CACHE_FILE='/var/lib/ntfy/cache.db', NTFY_BEHIND_PROXY='true')),
+                NTFY_CACHE_FILE='/var/lib/ntfy/cache.db', NTFY_BEHIND_PROXY='true',
+                NTFY_BASE_URL=f'https://{_env_host(f"ntfy.{domain}", env)}', NTFY_UPSTREAM_BASE_URL='https://ntfy.sh')),
         'grafana': _svc(STACK_IMAGES['grafana'], '127.0.0.1:3000:3000',
             ['grafana_data:/var/lib/grafana', './grafana/provisioning:/etc/grafana/provisioning:ro'],
             env_file=[f'./secrets/{env}/grafana.env'])}
