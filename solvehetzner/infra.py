@@ -495,20 +495,27 @@ def _ntfy_auth_query(token:str)->str: return base64.urlsafe_b64encode(f'Bearer {
 def _ensure_bugsink_project(base_url:str, token:str, project_name:str, *, team_name:str='EASE', http_client:httpx.Client=None)->str:
     hdrs = {'Authorization': f'Bearer {token}', 'Accept': 'application/json'}
     own, hc = http_client is None, http_client or httpx.Client(timeout=15.0)
+    def _j(resp):
+        resp.raise_for_status()
+        return resp.json() or {}
     try:
         base = base_url.rstrip('/')
-        teams = (hc.get(f'{base}/api/canonical/0/teams/', headers=hdrs).json() or {}).get('results') or []
+        teams = _j(hc.get(f'{base}/api/canonical/0/teams/', headers=hdrs)).get('results') or []
         team = next((t for t in teams if t.get('name') == team_name), None)
-        if not team: team = hc.post(f'{base}/api/canonical/0/teams/', headers=hdrs, json=dict(name=team_name)).json()
-        projs = (hc.get(f'{base}/api/canonical/0/projects/', headers=hdrs).json() or {}).get('results') or []
+        if not team: team = _j(hc.post(f'{base}/api/canonical/0/teams/', headers=hdrs, json=dict(name=team_name)))
+        projs = _j(hc.get(f'{base}/api/canonical/0/projects/', headers=hdrs)).get('results') or []
         proj = next((p for p in projs if p.get('name') == project_name), None)
-        if not proj: proj = hc.post(f'{base}/api/canonical/0/projects/', headers=hdrs, json=dict(name=project_name, team=team['id'])).json()
+        if not proj: proj = _j(hc.post(f'{base}/api/canonical/0/projects/', headers=hdrs, json=dict(name=project_name, team=team['id'])))
         dsn = proj.get('dsn') or ''
+        if not dsn and proj.get('id') is not None:
+            dsn = _j(hc.get(f"{base}/api/canonical/0/projects/{proj['id']}/", headers=hdrs)).get('dsn') or ''
         if not dsn: raise RuntimeError(f'Bugsink project {project_name!r} returned no DSN')
         return dsn
+
     finally:
         if own: hc.close()
 
+# %% #82e73516
 def bootstrap_obs(
     env:str='dev', # Target environment (`dev` or `prod`)
     *, bind_ip:str='10.24.0.250', # Private obs-1 IP address used by app nodes

@@ -1201,8 +1201,9 @@ def test_obs_ntfy_service_and_bootstrap_obs(tmp_path, monkeypatch):
         rs.get('http://127.0.0.1:18000/api/canonical/0/teams/').mock(return_value=httpx.Response(200, json=dict(results=[])))
         rs.post('http://127.0.0.1:18000/api/canonical/0/teams/').mock(return_value=httpx.Response(201, json=dict(id='t1', name='EASE')))
         rs.get('http://127.0.0.1:18000/api/canonical/0/projects/').mock(return_value=httpx.Response(200, json=dict(results=[])))
-        rs.post('http://127.0.0.1:18000/api/canonical/0/projects/').mock(
-            return_value=httpx.Response(201, json=dict(id=1, name='ease-dev', dsn='http://key@127.0.0.1:18000/1')))
+        rs.post('http://127.0.0.1:18000/api/canonical/0/projects/').mock(return_value=httpx.Response(201, json=dict(id=1, name='ease-dev')))
+        rs.get('http://127.0.0.1:18000/api/canonical/0/projects/1/').mock(
+            return_value=httpx.Response(200, json=dict(id=1, name='ease-dev', dsn='http://key@127.0.0.1:18000/1')))
         res = bootstrap_obs('dev', runner=_fake_ssh)
     assert res['status'] == 'PASS' and res['sentry_dsn'] == 'http://key@10.24.0.250:8000/1'
     assert res['bugsink_token'] == 'bs_tok_123'
