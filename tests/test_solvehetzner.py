@@ -127,7 +127,7 @@ def test_dns_ensure_wildcard_mutating():
         assert json.loads(create_rt.calls[0].request.content)['records'] == [dict(value='127.0.0.1')]
 
 class _FakeS3:
-    def __init__(self): self.objs, self.meta, self.kwargs, self.buckets, self.locks, self.versioned = {}, {}, {}, set(), {}, set()
+    def __init__(self): self.objs, self.meta, self.kwargs, self.buckets, self.locks, self.versioned, self.lifecycles = {}, {}, {}, set(), {}, set(), {}
     def list_buckets(self): return dict(Buckets=[dict(Name=b) for b in sorted(self.buckets)])
     def create_bucket(self, Bucket, **kw):
         self.buckets.add(Bucket)
@@ -136,6 +136,7 @@ class _FakeS3:
         if VersioningConfiguration.get('Status') == 'Enabled': self.versioned.add(Bucket)
     def get_bucket_versioning(self, Bucket): return dict(Status='Enabled' if Bucket in self.versioned else 'Suspended')
     def put_object_lock_configuration(self, Bucket, ObjectLockConfiguration): self.locks[Bucket] = ObjectLockConfiguration
+    def put_bucket_lifecycle_configuration(self, Bucket, LifecycleConfiguration): self.lifecycles[Bucket] = LifecycleConfiguration
     def get_object_lock_configuration(self, Bucket):
         if Bucket not in self.locks: raise KeyError('No lock')
         return dict(ObjectLockConfiguration=self.locks[Bucket])
@@ -155,6 +156,14 @@ def test_storage_bucket_worm_usage_and_publish_wheel(tmp_path):
     assert created['created'] is True and created['object_lock'] is True and created['retention_days'] == 35
     ver = verify_bucket_worm('ease-steuer', region='fsn1', s3_client=s3)
     assert ver['ok'] is True and ver['retention_mode'] == 'COMPLIANCE' and ver['retention_days'] == 35
+    zero_lc = ensure_bucket('ease-steuer', region='fsn1', versioning=True, object_lock=True, retention_days=35,
+        noncurrent_expiration_days=0, transient_prefixes=[], transient_expiration_days=0, s3_client=s3)
+    assert zero_lc['lifecycle_rules'] == 0
+    with pytest.raises(ValueError, match='object_lock'):
+        ensure_bucket('ease-steuer', region='fsn1', versioning=True, object_lock=True, noncurrent_expiration_days=30, s3_client=s3)
+    docs_bkt = ensure_bucket('ease-docs', region='fsn1', versioning=True, noncurrent_expiration_days=30,
+        transient_prefixes=['quarantine/', 'tasks/'], transient_expiration_days=7, s3_client=s3)
+    assert docs_bkt['lifecycle_rules'] == 3 and len(s3.lifecycles['ease-docs']['Rules']) == 3
 
     old_sha = 'b' * 64
     s3.put_object('ease-pypi', 'simple/ease-sdk/ease_sdk-0.8.0-py3-none-any.whl', b'old1', Metadata={'sha256': old_sha})
@@ -185,6 +194,11 @@ def test_ops_render_stack_deploy_and_worm_restore(tmp_path):
     stack = render_stack(ws, env='dev')
     svcs = stack['compose']['services']
     assert svcs['legal']['image'].startswith('${EASE_IMAGE_LEGAL:-ghcr.io/morscerta-crypto/')
+    assert svcs['legal']['mem_limit'] == '1g' and svcs['legal-fast']['mem_limit'] == '1536m'
+    assert svcs['clamav']['mem_limit'] == '2g' and svcs['ease-llm-relay']['mem_limit'] == '512m'
+    from solvehetzner.ops import _render_db_compose
+    db_cmd = _render_db_compose()['services']['postgres']['command']
+    assert 'max_connections=150' in db_cmd and 'shared_buffers=1GB' in db_cmd and 'max_wal_size=2GB' in db_cmd
     assert svcs['legal-fast']['env_file'] == ['./secrets/dev/legal-worker-fast.env']
     assert 'uptime-kuma' in svcs and svcs['uptime-kuma']['profiles'] == ['obs', 'all']
     assert 'grafana' in svcs and 'loki' in svcs

@@ -187,20 +187,25 @@ RUN apt-get update \
     && chown -R postgres:postgres /var/log/pgbackrest /var/spool/pgbackrest
 """
 
-def _render_db_compose(db_host:str='10.24.0.200', *, pitr:bool=True)->dict:
+def _render_db_compose(db_host:str='10.24.0.200', *, pitr:bool=True, max_connections:int=150,
+    shared_buffers:str='1GB', effective_cache_size:str='3GB', work_mem:str='16MB', max_wal_size:str='2GB')->dict:
     pg_hc = dict(test=['CMD-SHELL', 'pg_isready -U postgres'], interval='3s', timeout='3s', retries=40)
     vols = ['${PG_DATA_DIR:-/var/lib/postgresql/pgdata}:/var/lib/postgresql/data']
     env_files = ['./postgres.env']
     svc = dict(image='ease-postgres:17' if pitr else STACK_IMAGES['postgres'], restart='unless-stopped',
         env_file=env_files, volumes=vols, healthcheck=pg_hc)
+    pg_cfg = ['-c', f'max_connections={int(max_connections)}', '-c', f'shared_buffers={shared_buffers}',
+        '-c', f'effective_cache_size={effective_cache_size}', '-c', f'work_mem={work_mem}', '-c', f'max_wal_size={max_wal_size}']
     if pitr:
         svc['build'] = dict(context='.', network='host')
         svc['network_mode'] = 'host'
         env_files.append('./pgbackrest.env')
         vols.append('./pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro')
         svc['command'] = ['postgres', '-c', f'listen_addresses={db_host},127.0.0.1',
-            '-c', 'archive_mode=on', '-c', 'archive_command=pgbackrest --stanza=main archive-push %p']
-    else: svc['ports'] = [f'{db_host}:5432:5432']
+            '-c', 'archive_mode=on', '-c', 'archive_command=pgbackrest --stanza=main archive-push %p', *pg_cfg]
+    else:
+        svc['ports'] = [f'{db_host}:5432:5432']
+        svc['command'] = ['postgres', *pg_cfg]
     return dict(services=dict(postgres=svc))
 
 # %% #8137b222
@@ -413,7 +418,7 @@ def _render_worker_services(p:dict, img:str, env_dir:str, env:str)->dict:
         if not (w.get('id') and w.get('command')): continue
         wsvc = dict(image=img, restart='unless-stopped', command=list(w['command']), env_file=[_worker_env_file(env_dir, pid, w)],
             labels={'ease.product': pid, 'ease.env': env, 'ease.service': f"{pid}-{w['id']}"},
-            networks=['ease-internal'], healthcheck=dict(whc), depends_on={pid: dict(condition='service_healthy')})
+            networks=['ease-internal'], healthcheck=dict(whc), depends_on={pid: dict(condition='service_healthy')}, mem_limit=w.get('mem_limit') or '1536m')
         grace = w.get('stop_grace_seconds') or w.get('stop_seconds')
         if grace: wsvc['stop_grace_period'] = f'{int(grace)}s'
         if is_local:
@@ -445,7 +450,7 @@ def _render_product_services(p:dict, *, env:str, is_local:bool, env_dir:str, reg
         deps[f'{pid}-migrate'] = dict(condition='service_completed_successfully')
     svc = dict(image=img, restart='unless-stopped', command=list(web.get('command') or []),
         env_file=[f'{env_dir}/{pid}.env'], labels={'ease.product': pid, 'ease.env': env, 'ease.service': pid},
-        networks=['ease-internal'], healthcheck=_http_healthcheck(port, hpath, host))
+        networks=['ease-internal'], healthcheck=_http_healthcheck(port, hpath, host), mem_limit=web.get('mem_limit') or '1g')
     if deps: svc['depends_on'] = deps
     if is_local:
         if is_core: svc['volumes'] = ['./bootstrap:/bootstrap:ro']
@@ -471,12 +476,13 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
     if not is_local: caddy['env_file'] = [f'{env_dir}/caddy.env']
     clamav = dict(image='clamav/clamav-debian:latest' if is_local else imgs['clamav'], restart='unless-stopped',
         volumes=['clamav_db:/var/lib/clamav'], networks=['ease-internal'],
-        healthcheck=dict(test=['CMD', 'clamdscan', '--ping', '3'], interval='10s', timeout='10s', start_period='180s', retries=30))
+        healthcheck=dict(test=['CMD', 'clamdscan', '--ping', '3'], interval='10s', timeout='10s', start_period='180s', retries=30),
+        mem_limit='2g')
     if is_local: clamav['profiles'] = sorted(set(clamav_pids) | {'clamav', 'all'})
     llm_img = 'ease-local/ease-llm-relay:latest' if is_local else f'${{{_image_env_var("ease-llm-relay")}:-{registry}/ease-llm-relay:latest}}'
     llm_relay = dict(image=llm_img, restart='unless-stopped', command=['serve'],
         env_file=[f'{env_dir}/llm-relay.env'], volumes=['./llm-relay.json:/etc/ease/llm-relay.json:ro'], networks=['ease-internal'],
-        healthcheck=dict(test=['CMD', 'ease-llm-relay', 'healthcheck'], interval='15s', timeout='5s', retries=3))
+        healthcheck=dict(test=['CMD', 'ease-llm-relay', 'healthcheck'], interval='15s', timeout='5s', retries=3), mem_limit='512m')
     if is_local:
         df = _find_dockerfile(ws / 'ease-llm-relay')
         if df:

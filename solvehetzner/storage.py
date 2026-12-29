@@ -43,8 +43,11 @@ def _retry_no_such_bucket(fn, *, retries:int=5, delay:float=1.0, sleep_fn=time.s
 
 # %% #1a4d562b
 def ensure_bucket(bucket:str, *, region:str='fsn1', versioning:bool=True, object_lock:bool=False,
-    retention_days:int=None, retention_mode:str='COMPLIANCE', endpoint_url:str=None, s3_client=None, sleep_fn=time.sleep)->dict:
-    "Idempotently create a Hetzner S3 bucket, enforcing `ObjectLockEnabledForBucket=True` at creation time when required."
+    retention_days:int=None, retention_mode:str='COMPLIANCE', noncurrent_expiration_days:int=None,
+    transient_prefixes:list[str]=None, transient_expiration_days:int=7, endpoint_url:str=None, s3_client=None, sleep_fn=time.sleep)->dict:
+    "Idempotently create a Hetzner S3 bucket, enforcing `ObjectLockEnabledForBucket=True` at creation time and optional lifecycle rules."
+    if object_lock and (noncurrent_expiration_days or transient_prefixes):
+        raise ValueError('Cannot configure lifecycle expiration on an object_lock bucket')
     s3 = s3_client or globals()['s3_client'](region, endpoint_url=endpoint_url)
     existing = {b['Name'] for b in (s3.list_buckets().get('Buckets') or [])}
     created = bucket not in existing
@@ -58,9 +61,25 @@ def ensure_bucket(bucket:str, *, region:str='fsn1', versioning:bool=True, object
         if retention_days < 1: raise ValueError('retention_days must be >= 1')
         _retry_no_such_bucket(lambda: s3.put_object_lock_configuration(Bucket=bucket, ObjectLockConfiguration=dict(
             ObjectLockEnabled='Enabled', Rule=dict(DefaultRetention=dict(Mode=retention_mode, Days=int(retention_days))))), sleep_fn=sleep_fn)
+    rules = []
+    if noncurrent_expiration_days is not None:
+        if noncurrent_expiration_days < 0: raise ValueError('noncurrent_expiration_days must be >= 0')
+        if noncurrent_expiration_days > 0:
+            rules.append(dict(ID='expire-noncurrent-versions', Filter=dict(Prefix=''), Status='Enabled',
+                NoncurrentVersionExpiration=dict(NoncurrentDays=int(noncurrent_expiration_days)),
+                AbortIncompleteMultipartUpload=dict(DaysAfterInitiation=7)))
+    for pref in transient_prefixes or ():
+        if transient_expiration_days < 1: raise ValueError('transient_expiration_days must be >= 1')
+        slug = re.sub(r'[^a-z0-9]+', '-', pref.strip('/').lower()) or 'prefix'
+        rule = dict(ID=f'expire-transient-{slug}', Filter=dict(Prefix=pref), Status='Enabled',
+            Expiration=dict(Days=int(transient_expiration_days)))
+        if versioning: rule['NoncurrentVersionExpiration'] = dict(NoncurrentDays=int(transient_expiration_days))
+        rules.append(rule)
+    if rules:
+        _retry_no_such_bucket(lambda: s3.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration=dict(Rules=rules)), sleep_fn=sleep_fn)
     return dict(bucket=bucket, region=region, created=created, versioning=bool(versioning or object_lock),
         object_lock=bool(object_lock), retention_mode=retention_mode if object_lock and retention_days else None,
-        retention_days=retention_days if object_lock else None)
+        retention_days=retention_days if object_lock else None, lifecycle_rules=len(rules))
 
 # %% #48f3b283
 def verify_bucket_worm(bucket:str, *, region:str='nbg1', endpoint_url:str=None, s3_client=None)->dict:
