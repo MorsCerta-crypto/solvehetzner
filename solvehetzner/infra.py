@@ -542,7 +542,7 @@ def bootstrap_obs(
     cd = f'cd {shlex.quote(stack_dir)} && '
     bs_cmd = cd + 'docker compose exec -T bugsink bugsink-manage create_auth_token'
     u, pw = shlex.quote(ntfy_user), shlex.quote(secrets.token_urlsafe(24))
-    ntfy_cmd = cd + f'docker compose exec -T -e NTFY_PASSWORD={pw} ntfy sh -lc "ntfy user add --role=admin {u} 2>/dev/null || true; ntfy token add {u}"'
+    ntfy_cmd = cd + f'docker compose up -d ntfy && docker compose exec -T -e NTFY_PASSWORD={pw} ntfy sh -lc "ntfy user add --role=admin {u} 2>/dev/null || true; ntfy token add {u}"'
     if dry_run: return dict(env=senv, project=proj, bugsink_url=bugsink_url or f'http://{bind_ip}:8000',
         ntfy_base_url=ntfy_base, commands=dict(bugsink_token=bs_cmd, ntfy_token=ntfy_cmd), status='DRY_RUN', dry_run=True)
     ssh_kw = dict(env=senv, node='obs-1', app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, runner=runner)
