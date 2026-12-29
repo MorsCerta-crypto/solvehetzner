@@ -547,8 +547,9 @@ def bootstrap_obs(
     if bugsink_url or http_client is not None:
         dsn = _ensure_bugsink_project(bugsink_url or f'http://{bind_ip}:8000', btok, proj, http_client=http_client)
     else:
-        with ssh_tunnel('bugsink', env=senv, app_host=app_host, open_ssh=open_ssh, ops_token=ops_token) as lp:
-            dsn = _ensure_bugsink_project(f'http://127.0.0.1:{lp}', btok, proj)
+        with ssh_tunnel('bugsink', env=senv, app_host=app_host, open_ssh=open_ssh, ops_token=ops_token) as tun:
+            bs_url = tun['url'] if isinstance(tun, dict) else f'http://127.0.0.1:{tun}'
+            dsn = _ensure_bugsink_project(bs_url, btok, proj)
     dsn = re.sub(r'@(?:127\.0\.0\.1|localhost):\d+/', f'@{bind_ip}:8000/', dsn)
     nout = ssh_run(ntfy_cmd, **ssh_kw).get('stdout', '')
     m = re.search(r'tk_[A-Za-z0-9]+', nout)

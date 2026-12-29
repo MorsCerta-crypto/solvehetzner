@@ -1171,7 +1171,9 @@ EASE_DEV_ALLOWED_RECIPIENTS=pilot@example.de
     assert 'EASE_DEV_ALLOWED_RECIPIENTS=pilot@example.de' in cw_after and 'EASE_SMTP_HOST' not in cw_after
 
 
-def test_obs_ntfy_service_and_bootstrap_obs(tmp_path):
+def test_obs_ntfy_service_and_bootstrap_obs(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import solvehetzner.infra as infra_mod
     from solvehetzner.infra import bootstrap_obs
     from solvehetzner.ops import check_stack_images
     from solvehetzner.remote import OBS_PORTS
@@ -1191,13 +1193,17 @@ def test_obs_ntfy_service_and_bootstrap_obs(tmp_path):
         if 'bugsink-manage' in cmd: return dict(returncode=0, stdout='bs_tok_123\n', stderr='')
         return dict(returncode=0, stdout='token tk_abc123XYZ created\n', stderr='')
 
+    @contextmanager
+    def _fake_tunnel(port, **kw): yield dict(local_host='127.0.0.1', local_port=18000, url='http://127.0.0.1:18000')
+    monkeypatch.setattr(infra_mod, 'ssh_tunnel', _fake_tunnel)
+
     with respx.mock(assert_all_called=False) as rs:
-        rs.get('http://10.24.0.250:8000/api/canonical/0/teams/').mock(return_value=httpx.Response(200, json=dict(results=[])))
-        rs.post('http://10.24.0.250:8000/api/canonical/0/teams/').mock(return_value=httpx.Response(201, json=dict(id='t1', name='EASE')))
-        rs.get('http://10.24.0.250:8000/api/canonical/0/projects/').mock(return_value=httpx.Response(200, json=dict(results=[])))
-        rs.post('http://10.24.0.250:8000/api/canonical/0/projects/').mock(
-            return_value=httpx.Response(201, json=dict(id=1, name='ease-dev', dsn='http://key@127.0.0.1:8000/1')))
-        with httpx.Client() as hc: res = bootstrap_obs('dev', runner=_fake_ssh, http_client=hc)
+        rs.get('http://127.0.0.1:18000/api/canonical/0/teams/').mock(return_value=httpx.Response(200, json=dict(results=[])))
+        rs.post('http://127.0.0.1:18000/api/canonical/0/teams/').mock(return_value=httpx.Response(201, json=dict(id='t1', name='EASE')))
+        rs.get('http://127.0.0.1:18000/api/canonical/0/projects/').mock(return_value=httpx.Response(200, json=dict(results=[])))
+        rs.post('http://127.0.0.1:18000/api/canonical/0/projects/').mock(
+            return_value=httpx.Response(201, json=dict(id=1, name='ease-dev', dsn='http://key@127.0.0.1:18000/1')))
+        res = bootstrap_obs('dev', runner=_fake_ssh)
     assert res['status'] == 'PASS' and res['sentry_dsn'] == 'http://key@10.24.0.250:8000/1'
     assert res['bugsink_token'] == 'bs_tok_123'
     exp_auth = base64.urlsafe_b64encode(b'Bearer tk_abc123XYZ').decode('ascii').rstrip('=')
