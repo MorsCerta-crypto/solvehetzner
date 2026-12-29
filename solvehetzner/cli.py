@@ -94,7 +94,8 @@ infra.server-rescue cloud:server_rescue
 infra.volume-resize cloud:volume_resize
 infra.firewall-clean-ssh remote:cleanup_ephemeral_ssh_rules
 drill.alert infra:drill_alert
-drill.restore infra:drill_restore"""
+drill.restore infra:drill_restore
+obs.bootstrap infra:bootstrap_obs"""
 
 _DISPATCH = {(tuple(k.split('.', 1)) if '.' in k else (k, None)): v for k, v in (ln.split() for ln in _DISPATCH_SPEC.splitlines())}
 

@@ -4,17 +4,17 @@
 
 # %% auto #0
 __all__ = ['tls_check', 'caddy_reload', 'auth_check', 'secrets_check', 'disk_status', 'docker_prune', 'rolling_reboot',
-           'drill_alert', 'drill_restore']
+           'drill_alert', 'drill_restore', 'bootstrap_obs']
 
 # %% #00a0942d
 from collections import defaultdict
 from datetime import datetime, timezone
-import json, os, shlex, subprocess, socket, ssl, time
+import base64, json, os, re, secrets, shlex, subprocess, socket, ssl, time
 from pathlib import Path
 import httpx
 from .models import ResultList
 from .ops import _env_host, discover_products, restore_drill
-from .remote import REMOTE_APP_DIR, normalize_env, ssh_run, target_nodes
+from .remote import REMOTE_APP_DIR, REMOTE_OBS_DIR, normalize_env, ssh_run, ssh_tunnel, target_nodes
 
 # %% #426ea211
 def _default_domains(env:str, workspace:str|Path='.', domain:str='ease-ai.de')->list[str]:
@@ -488,3 +488,73 @@ def drill_restore(
     return dict(env=senv, db_name=db_name, bucket=bucket, status=res.get('status', 'PASS'),
         s3_key=res.get('s3_key'), replay_verified=bool(res.get('replay_ok', replay_fn is not None and not dry_run)),
         duration_s=dur, executed_at=started_at, dry_run=dry_run, detail=res)
+
+# %% #4c0cabb2
+def _ntfy_auth_query(token:str)->str: return base64.urlsafe_b64encode(f'Bearer {token}'.encode()).decode('ascii').rstrip('=')
+
+def _ensure_bugsink_project(base_url:str, token:str, project_name:str, *, team_name:str='EASE', http_client:httpx.Client=None)->str:
+    hdrs = {'Authorization': f'Bearer {token}', 'Accept': 'application/json'}
+    own, hc = http_client is None, http_client or httpx.Client(timeout=15.0)
+    try:
+        base = base_url.rstrip('/')
+        teams = (hc.get(f'{base}/api/canonical/0/teams/', headers=hdrs).json() or {}).get('results') or []
+        team = next((t for t in teams if t.get('name') == team_name), None)
+        if not team: team = hc.post(f'{base}/api/canonical/0/teams/', headers=hdrs, json=dict(name=team_name)).json()
+        projs = (hc.get(f'{base}/api/canonical/0/projects/', headers=hdrs).json() or {}).get('results') or []
+        proj = next((p for p in projs if p.get('name') == project_name), None)
+        if not proj: proj = hc.post(f'{base}/api/canonical/0/projects/', headers=hdrs, json=dict(name=project_name, team=team['id'])).json()
+        dsn = proj.get('dsn') or ''
+        if not dsn: raise RuntimeError(f'Bugsink project {project_name!r} returned no DSN')
+        return dsn
+    finally:
+        if own: hc.close()
+
+def bootstrap_obs(
+    env:str='dev', # Target environment (`dev` or `prod`)
+    *, bind_ip:str='10.24.0.250', # Private obs-1 IP address used by app nodes
+    bugsink_url:str=None, # Direct Bugsink base URL (opens `ssh_tunnel('bugsink')` when omitted)
+    bugsink_token:str=None, # Existing Bugsink API token (minted via `bugsink-manage` on `obs-1` if omitted)
+    ntfy_base_url:str=None, # Optional public ntfy base URL (defaults to `http://{bind_ip}:2586`)
+    project_name:str=None, # Single shared Bugsink project name (defaults to `ease-{env}`)
+    ntfy_user:str='ease', # Self-hosted ntfy service user
+    alert_topic:str=None, # ntfy alert topic (defaults to `ease-{env}-alerts`)
+    feedback_topic:str=None, # ntfy feedback topic (defaults to `ease-{env}-feedback`)
+    stack_dir:str=REMOTE_OBS_DIR, # Compose directory on `obs-1`
+    app_host:str=None, # Optional explicit SSH jump host
+    open_ssh:bool=False, # Temporarily open Hetzner SSH firewall rule
+    ops_token:str=None, # Hetzner ops token when `open_ssh=True`
+    http_client:httpx.Client=None, # Optional `httpx.Client` for Bugsink API calls
+    runner=None, # Optional SSH runner test hook
+    dry_run:bool=False, # Preview bootstrap commands without mutating `obs-1`
+)->dict:
+    "Idempotently bootstrap one shared Bugsink project (`SENTRY_DSN`) and self-hosted `ntfy` token URLs on `obs-1`."
+    senv = normalize_env(env)
+    proj = project_name or f'ease-{senv}'
+    a_topic, f_topic = alert_topic or f'ease-{senv}-alerts', feedback_topic or f'ease-{senv}-feedback'
+    ntfy_base = (ntfy_base_url or f'http://{bind_ip}:2586').rstrip('/')
+    cd = f'cd {shlex.quote(stack_dir)} && '
+    bs_cmd = cd + 'docker compose exec -T bugsink bugsink-manage create_auth_token'
+    u, pw = shlex.quote(ntfy_user), shlex.quote(secrets.token_urlsafe(24))
+    ntfy_cmd = cd + f'docker compose exec -T -e NTFY_PASSWORD={pw} ntfy sh -lc "ntfy user add --role=admin {u} 2>/dev/null || true; ntfy token add {u}"'
+    if dry_run: return dict(env=senv, project=proj, bugsink_url=bugsink_url or f'http://{bind_ip}:8000',
+        ntfy_base_url=ntfy_base, commands=dict(bugsink_token=bs_cmd, ntfy_token=ntfy_cmd), status='DRY_RUN', dry_run=True)
+    ssh_kw = dict(env=senv, node='obs-1', app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, runner=runner)
+    btok = (bugsink_token or os.environ.get('BUGSINK_TOKEN') or '').strip()
+    if not btok:
+        out = ssh_run(bs_cmd, **ssh_kw).get('stdout', '').strip().splitlines()
+        btok = out[-1].strip() if out else ''
+        if not btok: raise RuntimeError('bugsink-manage create_auth_token returned empty output')
+    if bugsink_url or http_client is not None:
+        dsn = _ensure_bugsink_project(bugsink_url or f'http://{bind_ip}:8000', btok, proj, http_client=http_client)
+    else:
+        with ssh_tunnel('bugsink', env=senv, app_host=app_host, open_ssh=open_ssh, ops_token=ops_token) as lp:
+            dsn = _ensure_bugsink_project(f'http://127.0.0.1:{lp}', btok, proj)
+    dsn = re.sub(r'@(?:127\.0\.0\.1|localhost):\d+/', f'@{bind_ip}:8000/', dsn)
+    nout = ssh_run(ntfy_cmd, **ssh_kw).get('stdout', '')
+    m = re.search(r'tk_[A-Za-z0-9]+', nout)
+    if not m: raise RuntimeError('ntfy token add returned no access token')
+    auth = _ntfy_auth_query(m.group(0))
+    return dict(env=senv, project=proj, sentry_dsn=dsn, bugsink_token=btok, ntfy_user=ntfy_user,
+        alert_ntfy_url=f'{ntfy_base}/{a_topic}?auth={auth}', ease_ntfy_url=f'{ntfy_base}/{f_topic}?auth={auth}',
+        status='PASS', dry_run=False)
+

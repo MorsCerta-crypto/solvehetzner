@@ -23,7 +23,7 @@ _all_ = ['NODE_IPS', 'OBS_PORTS', 'REMOTE_APP_DIR', 'REMOTE_DB_DIR', 'REMOTE_OBS
 NODE_IPS = {'app-1': '10.24.0.10', 'app-2': '10.24.0.11', 'db-1': '10.24.0.200', 'obs-1': '10.24.0.250',
     'app': '10.24.0.10', 'db': '10.24.0.200', 'obs': '10.24.0.250'}
 
-OBS_PORTS = dict(loki=3100, victoriametrics=8428, bugsink=8000, uptime_kuma=3001, grafana=3000, postgres=5432)
+OBS_PORTS = dict(loki=3100, victoriametrics=8428, bugsink=8000, uptime_kuma=3001, grafana=3000, ntfy=2586, postgres=5432)
 
 REMOTE_APP_DIR, COMPOSE_FILE = '/srv/ease', 'compose.yaml'
 REMOTE_DB_DIR, REMOTE_OBS_DIR = f'{REMOTE_APP_DIR}/postgres', REMOTE_APP_DIR

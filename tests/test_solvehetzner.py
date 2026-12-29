@@ -1169,3 +1169,37 @@ EASE_DEV_ALLOWED_RECIPIENTS=pilot@example.de
     assert 'EASE_EMAIL_PROVIDER=lettermint' in cw_after and 'EASE_EMAIL_API_KEY=lm_test_key' in cw_after
     assert 'EASE_EMAIL_SENDER=noreply@mail.ease-ai.de' in cw_after and 'EASE_DEV_TEST_RECIPIENT=qa@example.de' in cw_after
     assert 'EASE_DEV_ALLOWED_RECIPIENTS=pilot@example.de' in cw_after and 'EASE_SMTP_HOST' not in cw_after
+
+
+def test_obs_ntfy_service_and_bootstrap_obs(tmp_path):
+    from solvehetzner.infra import bootstrap_obs
+    from solvehetzner.ops import check_stack_images
+    from solvehetzner.remote import OBS_PORTS
+    assert OBS_PORTS['ntfy'] == 2586 and check_stack_images()['ok']
+    ws = tmp_path / 'ws'
+    (ws / 'rsc' / 'ease').mkdir(parents=True)
+    (ws / 'rsc' / 'ease' / 'product.yaml').write_text(_CORE_YAML)
+    obs = render_obs_stack(ws, env='prod', include_stopped=True)
+    ntfy_svc = obs['compose']['services']['ntfy']
+    assert '@sha256:' in ntfy_svc['image'] and ntfy_svc['environment']['NTFY_AUTH_DEFAULT_ACCESS'] == 'deny-all'
+    assert 'ntfy_data' in obs['compose']['volumes']
+    dry = bootstrap_obs('dev', dry_run=True)
+    assert dry['status'] == 'DRY_RUN' and dry['project'] == 'ease-dev' and 'ntfy token add' in dry['commands']['ntfy_token']
+
+    def _fake_ssh(argv, inp, to):
+        cmd = argv[-1]
+        if 'bugsink-manage' in cmd: return dict(returncode=0, stdout='bs_tok_123\n', stderr='')
+        return dict(returncode=0, stdout='token tk_abc123XYZ created\n', stderr='')
+
+    with respx.mock(assert_all_called=False) as rs:
+        rs.get('http://10.24.0.250:8000/api/canonical/0/teams/').mock(return_value=httpx.Response(200, json=dict(results=[])))
+        rs.post('http://10.24.0.250:8000/api/canonical/0/teams/').mock(return_value=httpx.Response(201, json=dict(id='t1', name='EASE')))
+        rs.get('http://10.24.0.250:8000/api/canonical/0/projects/').mock(return_value=httpx.Response(200, json=dict(results=[])))
+        rs.post('http://10.24.0.250:8000/api/canonical/0/projects/').mock(
+            return_value=httpx.Response(201, json=dict(id=1, name='ease-dev', dsn='http://key@127.0.0.1:8000/1')))
+        with httpx.Client() as hc: res = bootstrap_obs('dev', runner=_fake_ssh, http_client=hc)
+    assert res['status'] == 'PASS' and res['sentry_dsn'] == 'http://key@10.24.0.250:8000/1'
+    assert res['bugsink_token'] == 'bs_tok_123'
+    exp_auth = base64.urlsafe_b64encode(b'Bearer tk_abc123XYZ').decode('ascii').rstrip('=')
+    assert res['alert_ntfy_url'] == f'http://10.24.0.250:2586/ease-dev-alerts?auth={exp_auth}'
+    assert res['ease_ntfy_url'] == f'http://10.24.0.250:2586/ease-dev-feedback?auth={exp_auth}'

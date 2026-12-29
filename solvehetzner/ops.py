@@ -39,10 +39,11 @@ STACK_IMAGES = dict(postgres='postgres:17@sha256:2c8b5bd9fc09bfde001dd6a6f7cd192
     bugsink='bugsink/bugsink@sha256:661e8796ae4f6e505d22ca8205bc7ad77214a5e9a18c820299e0f1aa4dc6b1ad',
     uptime_kuma='louislam/uptime-kuma:1@sha256:70233f4acb5163fd2a59a49909cf01e44415cecff13dba69e3a86647a2919f83',
     mailpit='axllent/mailpit@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721',
+    ntfy='binwiederhier/ntfy:v2.40@sha256:d8d5029228fea8cbb61feb0b1e1cc83d4efbf883912adf2c89faeb76cc8ea757',
     seaweedfs='chrislusf/seaweedfs:4.48', greenmail='greenmail/standalone:2.1.3')
 
 _REMOTE_IMAGE_KEYS = ('postgres', 'zitadel', 'zitadel_login', 'caddy', 'clamav', 'python',
-    'alloy', 'loki', 'grafana', 'victoriametrics', 'bugsink', 'uptime_kuma', 'mailpit')
+    'alloy', 'loki', 'grafana', 'victoriametrics', 'bugsink', 'uptime_kuma', 'mailpit', 'ntfy')
 
 def check_stack_images(
     workspace:str|Path=None, # Optional workspace root to cross-check `ease-infra/hetzner/variables.tf`
@@ -677,10 +678,13 @@ def render_obs_stack(workspace:str|Path, *, env:str='prod', bind_ip:str='10.24.0
             command=['--storageDataPath=/storage', '--retentionPeriod=180d']),
         'bugsink': _svc(STACK_IMAGES['bugsink'], f'{bind_ip}:8000:8000', ['bugsink_data:/data'], env_file=[f'./secrets/{env}/bugsink.env']),
         'uptime-kuma': _svc(STACK_IMAGES['uptime_kuma'], f'{bind_ip}:3001:3001', ['uptime_kuma_data:/app/data']),
+        'ntfy': _svc(STACK_IMAGES['ntfy'], f'{bind_ip}:2586:80', ['ntfy_data:/var/lib/ntfy'], command=['serve'],
+            environment=dict(NTFY_AUTH_FILE='/var/lib/ntfy/user.db', NTFY_AUTH_DEFAULT_ACCESS='deny-all',
+                NTFY_CACHE_FILE='/var/lib/ntfy/cache.db', NTFY_BEHIND_PROXY='true')),
         'grafana': _svc(STACK_IMAGES['grafana'], '127.0.0.1:3000:3000',
             ['grafana_data:/var/lib/grafana', './grafana/provisioning:/etc/grafana/provisioning:ro'],
             env_file=[f'./secrets/{env}/grafana.env'])}
-    vols = dict(loki_data={}, vm_data={}, bugsink_data={}, uptime_kuma_data={}, grafana_data={})
+    vols = dict(loki_data={}, vm_data={}, bugsink_data={}, uptime_kuma_data={}, ntfy_data={}, grafana_data={})
     checks = [dict(name=f"{p['id']} ({env})", type='http', url=f"https://{_env_host(p['hostname'], env)}{p['health_path']}",
         interval=60, maxretries=2, expiryNotification=True) for p in products]
     checks.append(dict(name=f'backup-worm ({env})', type='push', interval=86400, maxretries=1))
