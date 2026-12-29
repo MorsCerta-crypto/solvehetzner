@@ -422,6 +422,7 @@ def _render_worker_services(p:dict, img:str, env_dir:str, env:str)->dict:
     for w in p['workers']:
         if not (w.get('id') and w.get('command')): continue
         wsvc = dict(image=img, restart='unless-stopped', command=list(w['command']), env_file=[_worker_env_file(env_dir, pid, w)],
+            environment=dict(EASE_CANDIDATE_ID=img),
             labels={'ease.product': pid, 'ease.env': env, 'ease.service': f"{pid}-{w['id']}"},
             networks=['ease-internal'], healthcheck=dict(whc), depends_on={pid: dict(condition='service_healthy')}, mem_limit=w.get('mem_limit') or '1536m')
         grace = w.get('stop_grace_seconds') or w.get('stop_seconds')
@@ -453,8 +454,8 @@ def _render_product_services(p:dict, *, env:str, is_local:bool, env_dir:str, reg
         if not is_core: msvc['profiles'] = [pid, 'all']
         svcs[f'{pid}-migrate'] = msvc
         deps[f'{pid}-migrate'] = dict(condition='service_completed_successfully')
-    svc = dict(image=img, restart='unless-stopped', command=list(web.get('command') or []),
-        env_file=[f'{env_dir}/{pid}.env'], labels={'ease.product': pid, 'ease.env': env, 'ease.service': pid},
+    svc = dict(image=img, restart='unless-stopped', command=list(web.get('command') or []), env_file=[f'{env_dir}/{pid}.env'],
+        environment=dict(EASE_CANDIDATE_ID=img), labels={'ease.product': pid, 'ease.env': env, 'ease.service': pid},
         networks=['ease-internal'], healthcheck=_http_healthcheck(port, hpath, host), mem_limit=web.get('mem_limit') or '1g')
     if deps: svc['depends_on'] = deps
     if is_local:
