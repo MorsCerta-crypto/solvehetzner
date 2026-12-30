@@ -504,8 +504,9 @@ async def register_services(store, cfg, creds, registered):
         pid = raw.get('id')
         if not pid or pid == 'core' or pid not in registered or pid not in (cfg.get('products') or {}): continue
         cid = ((cfg.get('products') or {}).get(pid) or {}).get('oidc_client_id', '')
+        has_api = bool(raw.get('api'))
         if tokens.get(pid):
-            web_scopes = ['identity', 'access', 'usage', 'email'] + (['contact:submit'] if pid == 'website' else [])
+            web_scopes = ['identity', 'access', 'usage', 'email'] + (['api:access', 'api:usage'] if has_api else []) + (['contact:submit'] if pid == 'website' else [])
             await store.register_service(f'local-{pid}-web', pid, tokens[pid], cid, web_scopes)
         for w in raw.get('workers') or []:
             wid = w.get('id')
@@ -513,7 +514,7 @@ async def register_services(store, cfg, creds, registered):
             if not (wid and tok): continue
             if 'privacy' in wid: scopes = ['privacy:execute', 'privacy:journal']
             else:
-                scopes = ['jobs', 'email:external', f'health:report:{wid}']
+                scopes = ['jobs', 'email:external', f'health:report:{wid}'] + (['api:usage', 'api:jobs'] if has_api else [])
                 if 'EASE_PRIVACY_SERVICE_TOKEN' in (w.get('secret_names') or []):
                     scopes += ['privacy:execute', 'privacy:journal']
             await store.register_service(f'local-{pid}-{wid}', pid, tok, cid, scopes)
