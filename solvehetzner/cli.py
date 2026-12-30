@@ -82,6 +82,7 @@ ops.maintenance ops:maintenance
 ops.restart ops:restart_service
 ops.sync-stack ops:sync_stack
 ops.upgrade-zitadel ops:upgrade_zitadel
+ops.invite-dev-user ops:invite_dev_user
 infra.tls-check infra:tls_check
 infra.caddy-reload infra:caddy_reload
 infra.auth-check infra:auth_check
@@ -274,6 +275,9 @@ def main(
     description:str=None, # Snapshot description (`create-snapshot`)
     message:str=None, # Maintenance or drill alert message
     reason:str=None, # Backup reason label (`backup now`)
+    email:str=None, # Tester email address (`ops invite-dev-user`)
+    products:str=None, # Comma-separated product IDs (`ops invite-dev-user`)
+    days:int=None, # Invite validity in days (`ops invite-dev-user`)
     node:str=None, # Target node (`app-1`, `app-2`, `db-1`, `obs-1`, CSV, or `all`)
     role:str=None, # Target server role (`ops sync-stack`: `app`, `obs`, or `db`)
     workspace:str='.', # Workspace root containing `*/ease/product.yaml`

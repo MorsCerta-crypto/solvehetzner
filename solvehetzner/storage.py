@@ -43,10 +43,10 @@ def _retry_no_such_bucket(fn, *, retries:int=5, delay:float=1.0, sleep_fn=time.s
 
 # %% #1a4d562b
 def ensure_bucket(bucket:str, *, region:str='fsn1', versioning:bool=True, object_lock:bool=False,
-    retention_days:int=None, retention_mode:str='COMPLIANCE', noncurrent_expiration_days:int=None,
+    retention_days:int=None, retention_mode:str='COMPLIANCE', current_expiration_days:int=None, noncurrent_expiration_days:int=None,
     transient_prefixes:list[str]=None, transient_expiration_days:int=7, endpoint_url:str=None, s3_client=None, sleep_fn=time.sleep)->dict:
     "Idempotently create a Hetzner S3 bucket, enforcing `ObjectLockEnabledForBucket=True` at creation time and optional lifecycle rules."
-    if object_lock and (noncurrent_expiration_days or transient_prefixes):
+    if object_lock and (current_expiration_days or noncurrent_expiration_days or transient_prefixes):
         raise ValueError('Cannot configure lifecycle expiration on an object_lock bucket')
     s3 = s3_client or globals()['s3_client'](region, endpoint_url=endpoint_url)
     existing = {b['Name'] for b in (s3.list_buckets().get('Buckets') or [])}
@@ -62,6 +62,11 @@ def ensure_bucket(bucket:str, *, region:str='fsn1', versioning:bool=True, object
         _retry_no_such_bucket(lambda: s3.put_object_lock_configuration(Bucket=bucket, ObjectLockConfiguration=dict(
             ObjectLockEnabled='Enabled', Rule=dict(DefaultRetention=dict(Mode=retention_mode, Days=int(retention_days))))), sleep_fn=sleep_fn)
     rules = []
+    if current_expiration_days is not None:
+        if current_expiration_days < 0: raise ValueError('current_expiration_days must be >= 0')
+        if current_expiration_days > 0:
+            rules.append(dict(ID='expire-current-objects', Filter=dict(Prefix=''), Status='Enabled',
+                Expiration=dict(Days=int(current_expiration_days))))
     if noncurrent_expiration_days is not None:
         if noncurrent_expiration_days < 0: raise ValueError('noncurrent_expiration_days must be >= 0')
         if noncurrent_expiration_days > 0:

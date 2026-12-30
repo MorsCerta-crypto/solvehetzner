@@ -450,7 +450,7 @@ def backup_now(
     db_url:str=None, # Optional direct PostgreSQL URL (skips SSH dump)
     env_file:str|Path=None, # Optional dotenv file (e.g. `/srv/ease/postgres/backup.env`) for local `db-1` runs
     key:str|bytes=None, # AES-256 backup encryption key
-    retention_days:int=35, # WORM Object Lock retention in days
+    retention_days:int=None, # WORM Object Lock retention in days (defaults from ENV_PROFILES[env])
     reason:str=None, # Optional operator reason tag
     endpoint_url:str=None, region:str='nbg1', prefix:str='pg-worm',
     s3_client=None, dump_fn=None, node:str='db-1', open_ssh:bool=False,

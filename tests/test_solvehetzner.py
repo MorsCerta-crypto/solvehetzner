@@ -429,6 +429,10 @@ def test_wheelhouse_local_first_and_upstream_proxy(tmp_path):
         assert all(auth == 'Basic dGVzdA==' for _, _, auth in seen)
         assert not any('secret' in path for _, path, _ in seen)
         assert [p.name for p in dists.glob('*.whl')] == ['ease_sdk-4.9.0-py3-none-any.whl']
+        (dists / 'ease_sdk-4.9.0-py3-none-any.whl').unlink()
+        build_wheelhouse_index(dists)
+        assert not (dists / 'simple' / 'ease-sdk').exists()
+        assert httpx.get(f'{base}/simple/ease-sdk/').status_code == 404
     finally:
         srv.shutdown()
         srv.server_close()
@@ -506,7 +510,7 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert not (app_d / 'mail-relay.toml').exists()
     assert not (app_d / 'secrets' / 'dev' / 'stripe-mock.env').exists()
     assert '10.24.0.200:5432/ease_llm_relay' in (app_d / 'secrets' / 'dev' / 'ease-llm-relay-migrate.env').read_text()
-    assert json.loads((app_d / 'llm-relay.json').read_text())['products']['steuer']['monthly_eur'] == 25.0
+    assert json.loads((app_d / 'llm-relay.json').read_text())['products']['steuer']['monthly_eur'] == 5.0
     assert 'ZITADEL_FIRSTINSTANCE_LOGINCLIENTPATPATH=/zitadel-init/login-client.pat' in (app_d / 'secrets' / 'dev' / 'zitadel.env').read_text()
     assert 'ensure_login_client_pat' in (app_d / 'bootstrap_zitadel.py').read_text()
     assert 'ensure_smtp' in (app_d / 'bootstrap_zitadel.py').read_text() and '/admin/v1/smtp' in (app_d / 'bootstrap_zitadel.py').read_text()
@@ -521,7 +525,8 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert not (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'mailpit.env').exists() and prod_out['env'] == 'prod'
     db_comp = (db_d / 'compose.yaml').read_text()
     assert 'image: ease-postgres:17' in db_comp and 'network: host' in db_comp and 'network_mode: host' in db_comp and 'ports:' not in db_comp
-    assert 'archive_mode=on' in db_comp and 'pgvector' not in db_comp
+    assert 'archive_mode=off' in db_comp and 'pgvector' not in db_comp
+    assert 'archive_mode=on' in (tmp_path / 'bundle-prod' / 'db' / 'compose.yaml').read_text()
     assert 'FROM postgres:17@sha256:' in (db_d / 'Dockerfile').read_text() and 'pgbackrest' in (db_d / 'Dockerfile').read_text()
     assert 'docker compose up -d --build --wait postgres' in (db_d / 'bootstrap-db.sh').read_text()
     assert './pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro' in db_comp and './pgbackrest.env' in db_comp
@@ -986,8 +991,9 @@ def test_phase2_upgrade_hardening(tmp_path):
     assert 'steuer' not in render_stack(ws, env='prod')['products']
     (ws / 'ease-ai-website' / 'ease').mkdir(parents=True)
     (ws / 'ease-ai-website' / 'ease' / 'product.yaml').write_text('id: website\nhostname: ease-ai.de\nweb:\n  port: 8000\n')
-    dev_cf = render_stack(ws, env='dev')['caddyfile']
-    assert 'ease-ai.de, www.ease-ai.de {\n  respond /metrics 404\n  reverse_proxy website:8000 {\n    header_up Host dev.ease-ai.de\n  }\n}' in dev_cf
+    assert 'ease-ai.de, www.ease-ai.de {' not in render_stack(ws, env='dev')['caddyfile']
+    dev_cf = render_stack(ws, env='dev', bind_apex_to_dev=True)['caddyfile']
+    assert 'ease-ai.de, www.ease-ai.de {' in dev_cf and 'header_up Host dev.ease-ai.de' in dev_cf
     db_sync = sync_stack(ws, env='prod', role='db', node='db-steuer', app_host='1.2.3.4', runner=lambda a, i, t: dict(returncode=1, stdout='', stderr=''))
     assert db_sync['results']['db-steuer']['drifted'] == [COMPOSE_FILE, 'Dockerfile', 'pgbackrest.conf']
     assert 'listen_addresses=10.24.0.201,127.0.0.1' in db_sync['results']['db-steuer']['files'][COMPOSE_FILE]['diff']
@@ -1196,7 +1202,7 @@ async def test_server_location_fallback_account_caddy_and_dev_mail_bootstrap(tmp
     (ws / 'ease-ai-website' / 'ease').mkdir(parents=True)
     (ws / 'ease-ai-website' / 'ease' / 'product.yaml').write_text('id: website\nhostname: ease-ai.de\nweb:\n  port: 8000\n')
     dev_cf = render_stack(ws, env='dev')['caddyfile']
-    assert 'account.dev.ease-ai.de {\n  redir / https://core.dev.ease-ai.de/account 308\n  redir https://core.dev.ease-ai.de{uri} 308\n}' in dev_cf
+    assert 'account.dev.ease-ai.de {\n  header X-Robots-Tag "noindex, nofollow, noarchive"\n  redir / https://core.dev.ease-ai.de/account 308\n  redir https://core.dev.ease-ai.de{uri} 308\n}' in dev_cf
     assert 'ntfy.dev.ease-ai.de {\n  reverse_proxy http://10.24.0.250:2586\n}' in dev_cf
     prod_cf = render_stack(ws, env='prod', include_stopped=True)['caddyfile']
     assert 'account.ease-ai.de {\n  redir / https://core.ease-ai.de/account 308\n  redir https://core.ease-ai.de{uri} 308\n}' in prod_cf
@@ -1296,3 +1302,84 @@ database:
     prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
     kv2 = dict(ln.split('=', 1) for ln in env_p.read_text().splitlines() if '=' in ln)
     assert kv2['BUILDING_CLOUD_BUNDLE_SIGNING_KEY_PEM'] == pem1
+
+
+@pytest.mark.asyncio
+async def test_dev_prod_env_profiles_access_gate_and_low_footprint(tmp_path):
+    from solvehetzner.db import backup_now
+    from solvehetzner.ops import ENV_PROFILES, _render_db_compose, _render_pgbackrest_conf, invite_dev_user
+    # 1. S3 current_expiration_days in ensure_bucket
+    s3 = _FakeS3()
+    bkt = ensure_bucket('ease-dev-docs', region='fsn1', versioning=True, current_expiration_days=3, noncurrent_expiration_days=1, s3_client=s3)
+    assert bkt['lifecycle_rules'] == 2
+    ids = {r['ID']: r for r in s3.lifecycles['ease-dev-docs']['Rules']}
+    assert ids['expire-current-objects']['Expiration'] == {'Days': 3}
+    assert ids['expire-noncurrent-versions']['NoncurrentVersionExpiration'] == {'NoncurrentDays': 1}
+    with pytest.raises(ValueError, match='object_lock'):
+        ensure_bucket('ease-prod-steuer', object_lock=True, current_expiration_days=3, s3_client=s3)
+
+    # 2. backup_worm & backup_now env-aware ObjectLockMode + retention
+    key_b64 = base64.urlsafe_b64encode(os.urandom(32)).decode('ascii')
+    dev_dry = backup_worm('ease_core', 'ease-dev-worm-backups', env='dev', dry_run=True)
+    prod_dry = backup_worm('ease_core', 'ease-prod-worm-backups', env='prod', dry_run=True)
+    assert dev_dry['object_lock_mode'] == 'GOVERNANCE' and prod_dry['object_lock_mode'] == 'COMPLIANCE'
+    s3_w = _FakeS3()
+    dev_bkp = backup_worm('ease_core', 'ease-dev-worm-backups', env='dev', key=key_b64, s3_client=s3_w, dump_fn=lambda _: b'PGDMP')
+    assert dev_bkp['object_lock_mode'] == 'GOVERNANCE'
+    assert s3_w.kwargs[dev_bkp['key']]['ObjectLockMode'] == 'GOVERNANCE'
+    now_res = backup_now('ease_core', env='dev', bucket='ease-dev-worm-backups', key=key_b64, s3_client=s3_w, dump_fn=lambda _: b'PGDMP', dry_run=True)
+    assert now_res['backups'][0]['object_lock_mode'] == 'GOVERNANCE'
+
+    # 3. DB compose, pgBackRest conf, systemd timers, and Observability retention
+    assert 'archive_mode=off' in _render_db_compose(env='dev')['services']['postgres']['command']
+    assert 'archive_mode=on' in _render_db_compose(env='prod')['services']['postgres']['command']
+    assert 'repo1-retention-full=2' in _render_pgbackrest_conf('dev') and 'repo1-retention-full=4' in _render_pgbackrest_conf('prod')
+
+    ws = tmp_path / 'ws'
+    (ws / 'rsc' / 'ease').mkdir(parents=True)
+    (ws / 'rsc' / 'ease' / 'product.yaml').write_text(_CORE_YAML)
+    (ws / 'steuerberater-platform' / 'ease').mkdir(parents=True)
+    (ws / 'steuerberater-platform' / 'ease' / 'product.yaml').write_text(_STEUER_YAML + '\nbudget:\n  model_monthly_eur: 250.0\n')
+    (ws / 'ease-ai-website' / 'ease').mkdir(parents=True)
+    (ws / 'ease-ai-website' / 'ease' / 'product.yaml').write_text('id: website\nhostname: ease-ai.de\nweb:\n  port: 8000\n')
+
+    obs_dev = render_obs_stack(ws, env='dev', include_stopped=True)
+    assert '--retentionPeriod=7d' in obs_dev['compose']['services']['victoriametrics']['command']
+    assert 'retention_period: 168h' in obs_dev['loki_config']
+    assert './loki-config.yaml:/etc/loki/local-config.yaml:ro' in obs_dev['compose']['services']['loki']['volumes']
+    worm_chk = next(c for c in obs_dev['uptime_checks'] if 'backup-worm' in c['name'])
+    assert worm_chk['interval'] == 604800
+
+    # 4. Caddy dev-gate, X-Robots-Tag, and apex protection
+    dev_cf = render_stack(ws, env='dev')['caddyfile']
+    assert 'header X-Robots-Tag "noindex, nofollow, noarchive"' in dev_cf
+    assert 'uri /internal/caddy/dev-gate' in dev_cf and 'forward_auth @dev_gate http://core:8000' in dev_cf
+    assert '/v1/* /admin /admin/*' in dev_cf
+    assert 'ease-ai.de, www.ease-ai.de {' not in dev_cf
+    assert 'ease-ai.de, www.ease-ai.de {' in render_stack(ws, env='dev', bind_apex_to_dev=True)['caddyfile']
+
+    # 5. Remote bootstrap dev profile: LLM caps, env caps, Zitadel policy, WORM timer
+    bundle = tmp_path / 'dev-bundle'
+    prepare_remote_bootstrap(ws, bundle, env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
+    relay = json.loads((bundle / 'app' / 'llm-relay.json').read_text())
+    assert relay['products']['steuer']['monthly_eur'] == 5.0 and relay['products']['steuer']['daily_eur'] == 2.0
+    assert relay['products']['website']['monthly_eur'] == 2.0
+    assert relay['limits']['default'] == ENV_PROFILES['dev']['llm_limits']['default']
+    st_env = (bundle / 'app' / 'secrets' / 'dev' / 'steuer.env').read_text()
+    assert 'EASE_ACCESS_MODE=invite_only' in st_env and 'MAX_DOCUMENT_UPLOAD_BYTES=5242880' in st_env
+    assert 'EASE_MAX_RETENTION_DAYS=3' in st_env and 'EASE_LLM_DAILY_EUR_CAP=2.0' in st_env
+    assert 'ensure_login_policy(pat, allow_register=False)' in (bundle / 'app' / 'bootstrap_zitadel.py').read_text()
+    assert 'ConditionPathExists=/srv/ease/postgres/.pitr-enabled' in (bundle / 'db' / 'systemd' / 'ease-pgbackrest-backup.timer').read_text()
+    assert 'OnCalendar=Sun *-*-* 04:15:00 UTC' in (bundle / 'db' / 'systemd' / 'ease-worm-backup.timer').read_text()
+
+    # 6. invite_dev_user + CLI dispatch
+    with pytest.raises(ValueError, match='non-production'): invite_dev_user('tester@example.de', env='prod', dry_run=True)
+    with respx.mock(assert_all_called=True) as rs:
+        route = rs.post('https://core.dev.ease-ai.de/v1/deployments/dev-invite').mock(
+            return_value=httpx.Response(200, json=dict(email='tester@example.de', products=['steuer'], expires_at='2027-01-13T00:00:00Z')))
+        inv = invite_dev_user('Tester@Example.de', products='steuer', days=14, env='dev',
+            rsc_url='https://core.dev.ease-ai.de', service_token='tok-dev')
+        assert inv['email'] == 'tester@example.de' and inv['products'] == ['steuer']
+        assert route.calls[0].request.headers['authorization'] == 'Bearer tok-dev'
+    cli_out = json.loads(await run_cli('ops', subop='invite-dev-user', email='qa@example.de', products='steuer,docs', days=7, env='dev', dry_run=True, as_json=True))
+    assert cli_out['dry_run'] is True and cli_out['products'] == ['steuer', 'docs'] and cli_out['days'] == 7

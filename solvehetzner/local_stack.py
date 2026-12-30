@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 import yaml
 from fastcore.script import call_parse
 from .ops import (_DEV_MAILPIT_CA_PATH, _env_host, _render_db_compose, _render_db_dockerfile, _render_pgbackrest_conf, backup_worm,
-    default_product_db, discover_products, normalize_pkg, render_stack, restore_drill_local)
+    default_product_db, discover_products, env_profile, normalize_pkg, render_stack, restore_drill_local)
 from .remote import COMPOSE_FILE
 
 # %% #477d11a4
@@ -124,6 +124,7 @@ def build_wheelhouse_index(dist_dir:str|Path)->dict:
     "Generate a PEP-503 simple HTML index under <dist_dir>/simple/ pointing at local .whl and .tar.gz distributions."
     root = Path(dist_dir)
     simple = root / 'simple'
+    if simple.exists(): shutil.rmtree(simple)
     simple.mkdir(parents=True, exist_ok=True)
     pkgs = {}
     for dist in sorted([*root.glob('*.whl'), *root.glob('*.tar.gz')]):
@@ -410,10 +411,18 @@ def ensure_smtp(pat):
         'tls': tls, 'host': host, 'user': user, 'password': pw, 'description': 'EASE Bootstrap SMTP'})['id']
     if not match or match.get('state') != 'SMTP_CONFIG_ACTIVE': api(pat, 'POST', f'/admin/v1/smtp/{sid}/_activate', {})
 
+def ensure_login_policy(pat, allow_register=False):
+    pol = (api(pat, 'GET', '/admin/v1/policies/login') or {}).get('policy') or {}
+    if pol.get('allowRegister') is allow_register: return
+    ro = {'idps', 'details', 'isDefault', 'secondFactors', 'multiFactors'}
+    desired = {k: v for k, v in pol.items() if k not in ro} | {'allowRegister': allow_register}
+    api(pat, 'PUT', '/admin/v1/policies/login', desired)
+
 def main():
     pat = wait_pat()
     ensure_login_client_pat(pat)
     ensure_smtp(pat)
+    if os.environ.get('EASE_ENVIRONMENT') == 'dev' or HOST.startswith('auth.dev.'): ensure_login_policy(pat, allow_register=False)
     cfg = json.loads(CFG_PATH.read_text())
     projs = api(pat, 'POST', '/management/v1/projects/_search', {'queries': [{'nameQuery': {'name': 'ease', 'method': 'TEXT_QUERY_METHOD_EQUALS'}}]}).get('result') or []
     proj_id = projs[0]['id'] if projs else api(pat, 'POST', '/management/v1/projects', {'name': 'ease', 'projectRoleAssertion': True})['id']
@@ -766,20 +775,25 @@ def _write_legal_graph_envs(env_dir:Path, role_pws:dict, *, env:str, db_host:str
 # %% #49689e99
 def _write_llm_relay_files(app_dir:Path, env_dir:Path, products:list[dict], creds:dict, *, env:str, db_host:str,
     llm_mode:str='live', limits:dict=None):
+    prof = env_profile(env)
     llm_db = _pg_url('ease_llm_relay', creds['role_passwords']['ease_llm_relay'], 'ease_llm_relay', host=db_host)
     relay_env = dict(EASE_ENVIRONMENT=env, DATABASE_URL=llm_db, EASE_LLM_RELAY_CONFIG='/etc/ease/llm-relay.json')
     if llm_mode == 'mock':
         relay_env.update(MISTRAL_UPSTREAM_URL='http://llm-mock:8090/v1', VERTEX_AI_UPSTREAM_URL='http://llm-mock:8090/v1',
             MISTRAL_API_KEY='local-mock-token', VERTEX_AI_ACCESS_TOKEN='local-mock-token')
-    prods_cfg = {}
+    prods_cfg, mcap, dcap = {}, prof['llm_monthly_eur_cap'], prof['llm_daily_eur_cap']
     for p in products:
         pid = p['id']
         env_key = f"LLM_RELAY_TOKEN_{re.sub(r'[^A-Za-z0-9]+', '_', pid).upper()}"
         relay_env[env_key] = creds['llm_relay_tokens'][pid]
         eur = ((p.get('raw') or {}).get('budget') or {}).get('model_monthly_eur')
-        prods_cfg[pid] = dict(token_env=env_key, monthly_eur=None if eur is None else float(eur))
+        if mcap is not None: monthly = min(float(eur), float(mcap)) if eur is not None else min(2.0, float(mcap))
+        else: monthly = 0.0 if eur is None else float(eur)
+        entry = dict(token_env=env_key, monthly_eur=monthly)
+        if dcap is not None: entry['daily_eur'] = float(dcap)
+        prods_cfg[pid] = entry
     raw_lim = os.getenv('EASE_LLM_RELAY_LIMITS_JSON', '').strip()
-    lim_cfg = limits if limits is not None else (json.loads(raw_lim) if raw_lim else {})
+    lim_cfg = limits if limits is not None else (json.loads(raw_lim) if raw_lim else dict(prof['llm_limits'] or {}))
     (app_dir / 'llm-relay.json').write_text(json.dumps(dict(products=prods_cfg, limits=lim_cfg), indent=2) + '\n')
     _write_env(env_dir / 'llm-relay.env', relay_env)
     if env != 'local': _write_env(env_dir / 'ease-llm-relay-migrate.env', dict(EASE_ENVIRONMENT=env, DATABASE_URL=llm_db))
@@ -840,6 +854,11 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
         VERTEX_AI_BASE_URL='http://ease-llm-relay:8095/vertex', VERTEX_AI_ACCESS_TOKEN=llm_tok,
         LLM_BASE_URL='http://ease-llm-relay:8095/mistral/v1', LLM_API_KEY=llm_tok)
     common.update(_product_extra_env(pid, creds, role_pws, db_host=db_host, env=env))
+    prof = env_profile(env)
+    common['EASE_ACCESS_MODE'] = prof['access_mode']
+    if prof['upload_limit_bytes'] is not None: common['MAX_DOCUMENT_UPLOAD_BYTES'] = str(prof['upload_limit_bytes'])
+    if prof['max_retention_days'] is not None: common['EASE_MAX_RETENTION_DAYS'] = str(prof['max_retention_days'])
+    if prof['llm_sdk_env']: common.update(prof['llm_sdk_env'])
     if p.get('uses_legal_graph'):
         lg_read = _pg_url('legal_graph_reader', role_pws['legal_graph_reader'], 'legal_graph', host=db_host)
         common.update(LEGAL_GRAPH_DATABASE_URL=lg_read, LEGAL_GRAPH_READ_URL=lg_read, WORKER_GRAPH_READ_URL=lg_read)
@@ -991,7 +1010,7 @@ sudo mkdir -p "$pg_dir" && sudo chmod 700 "$pg_dir"
 printf 'PG_DATA_DIR=%s\n' "$pg_dir" > .env && chmod 600 .env
 docker compose up -d --build --wait postgres
 docker compose exec -T postgres psql -U postgres -v ON_ERROR_STOP=1 < init-db.sql
-if [ -f pgbackrest.conf ] && [ -s pgbackrest.env ]; then
+if [ -f pgbackrest.conf ] && [ -s pgbackrest.env ] && [ "$(docker compose exec -T postgres psql -U postgres -Atc 'SHOW archive_mode')" = "on" ]; then
   docker compose exec -T -u postgres postgres pgbackrest --stanza=main stanza-create
   docker compose exec -T -u postgres postgres pgbackrest --stanza=main check
   docker compose exec -T -u postgres postgres pgbackrest --stanza=main --type=full backup
@@ -1020,8 +1039,22 @@ Persistent=true
 WantedBy=timers.target
 """
 
+def _render_pgbackrest_systemd(env:str)->tuple[str, str]:
+    prof = env_profile(env)
+    cond = '' if prof['pg_archive_mode'] else '\nConditionPathExists=/srv/ease/postgres/.pitr-enabled'
+    cmd = '/usr/bin/docker compose exec -T -u postgres postgres pgbackrest --stanza=main --type=full backup' if prof['pgbackrest_type'] == 'full' else "/bin/sh -c 't=diff; [ \"$(date -u +%u)\" = \"7\" ] && t=full; exec /usr/bin/docker compose exec -T -u postgres postgres pgbackrest --stanza=main --type=\"$t\" backup'"
+    svc = f'[Unit]\nDescription=EASE PostgreSQL pgBackRest backup ({env})\nAfter=docker.service\nRequires=docker.service{cond}\n\n[Service]\nType=oneshot\nWorkingDirectory=/srv/ease/postgres\nExecStart={cmd}\n'
+    tmr = f'[Unit]\nDescription=Scheduled EASE PostgreSQL pgBackRest backup ({env}){cond}\n\n[Timer]\nOnCalendar={prof["pgbackrest_calendar"]}\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n'
+    return svc, tmr
+
+def _render_worm_systemd(env:str)->tuple[str, str]:
+    prof = env_profile(env)
+    svc = f'[Unit]\nDescription=EASE PostgreSQL encrypted WORM backup ({env})\nAfter=docker.service\nRequires=docker.service\n\n[Service]\nType=oneshot\nWorkingDirectory=/srv/ease/postgres\nExecStart=/srv/ease/.venv/bin/solvehetzner backup now --env {env} --env-file /srv/ease/postgres/backup.env\n'
+    tmr = f'[Unit]\nDescription=Scheduled EASE PostgreSQL encrypted WORM backup ({env})\n\n[Timer]\nOnCalendar={prof["worm_calendar"]}\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n'
+    return svc, tmr
+
 def _write_db_bundle(db_dir:Path, products:list[dict], creds:dict, *, env:str, db_host:str, ak:str, sk:str):
-    (db_dir / COMPOSE_FILE).write_text(yaml.safe_dump(_render_db_compose(db_host), sort_keys=False))
+    (db_dir / COMPOSE_FILE).write_text(yaml.safe_dump(_render_db_compose(db_host, env=env), sort_keys=False))
     (db_dir / 'Dockerfile').write_text(_render_db_dockerfile())
     (db_dir / 'pgbackrest.conf').write_text(_render_pgbackrest_conf(env))
     _write_env(db_dir / 'postgres.env', dict(POSTGRES_USER='postgres', POSTGRES_PASSWORD=creds['postgres_password']))
@@ -1033,8 +1066,12 @@ def _write_db_bundle(db_dir:Path, products:list[dict], creds:dict, *, env:str, d
     (db_dir / 'init-db.sql').write_text(render_init_db_sql(products, creds))
     sdir = db_dir / 'systemd'
     sdir.mkdir(exist_ok=True)
-    (sdir / 'ease-pgbackrest-backup.service').write_text(_PGBACKREST_SERVICE)
-    (sdir / 'ease-pgbackrest-backup.timer').write_text(_PGBACKREST_TIMER)
+    pg_svc, pg_tmr = _render_pgbackrest_systemd(env)
+    (sdir / 'ease-pgbackrest-backup.service').write_text(pg_svc)
+    (sdir / 'ease-pgbackrest-backup.timer').write_text(pg_tmr)
+    worm_svc, worm_tmr = _render_worm_systemd(env)
+    (sdir / 'ease-worm-backup.service').write_text(worm_svc)
+    (sdir / 'ease-worm-backup.timer').write_text(worm_tmr)
 
 # %% #43f75914
 _APP_BOOTSTRAP_SH = r"""#!/usr/bin/env bash
