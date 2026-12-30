@@ -1217,3 +1217,32 @@ def test_obs_ntfy_service_and_bootstrap_obs(tmp_path, monkeypatch):
     assert res['alert_ntfy_url'] == f'http://10.24.0.250:2586/ease-dev-alerts?auth={exp_auth}'
     assert res['ease_ntfy_url'] == f'http://10.24.0.250:2586/ease-dev-feedback?auth={exp_auth}'
     assert res['sales_ntfy_url'] == f'http://10.24.0.250:2586/ease-dev-sales?auth={exp_auth}'
+
+
+def test_prepare_remote_bootstrap_building_cloud_signing_key(tmp_path):
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    ws = tmp_path / 'ws'
+    building_yaml = '''id: building-cloud
+hostname: building.ease-ai.de
+web:
+  runtime: container
+  port: 8000
+  command: [building-cloud, serve, --hosted]
+database:
+  engine: postgresql
+  runtime_role: building_runtime
+  migration_role: building_migrate
+'''
+    for rel, txt in (('rsc/ease/product.yaml', _CORE_YAML), ('building-cloud/ease/product.yaml', building_yaml)):
+        p = ws / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(txt)
+    prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
+    env_p = tmp_path / 'bundle' / 'app' / 'secrets' / 'dev' / 'building-cloud.env'
+    kv = dict(ln.split('=', 1) for ln in env_p.read_text().splitlines() if '=' in ln)
+    pem1 = kv['BUILDING_CLOUD_BUNDLE_SIGNING_KEY_PEM']
+    assert '-----BEGIN PRIVATE KEY-----\\n' in pem1 and '\n' not in pem1
+    assert load_pem_private_key(pem1.replace('\\n', '\n').encode('utf-8'), password=None) is not None
+    prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
+    kv2 = dict(ln.split('=', 1) for ln in env_p.read_text().splitlines() if '=' in ln)
+    assert kv2['BUILDING_CLOUD_BUNDLE_SIGNING_KEY_PEM'] == pem1
