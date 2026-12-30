@@ -172,11 +172,18 @@ def _parse_key_flags(text:str)->dict[str, bool]:
 
 
 # %% #406d7074
-def _paddle_env_ok(senv:str, penv:str, purl:str, has_wh:bool)->bool:
-    p, u = penv.strip().lower(), purl.strip().lower()
-    if senv == 'prod': return p == 'live' and 'sandbox' not in u and 'paddle-mock' not in u and has_wh
-    if senv == 'dev': return p == 'sandbox' and has_wh
-    return p != 'live'
+_STRIPE_FLAG_KEYS = ('EASE_OWNER_ISSUER', 'EASE_OIDC_ISSUER', 'EASE_STRIPE_MODE', 'EASE_STRIPE_SECRET_KEY',
+    'EASE_STRIPE_WEBHOOK_SECRET', 'EASE_STRIPE_API_BASE_URL', 'EASE_STRIPE_TAX_RATE_ID', 'EASE_BILLING_OWNER_ONLY')
+
+def _stripe_env_ok(senv:str, mode:str, key:str, whsec:str, url:str, tax_rate:str='', owner_only:str='')->bool:
+    m, k, w, u, tx, oo = mode.strip().lower(), key.strip(), whsec.strip(), url.strip().lower(), tax_rate.strip(), owner_only.strip().lower()
+    if senv == 'prod':
+        return (m in ('', 'live') and k.startswith(('sk_live_', 'rk_live_')) and w.startswith('whsec_')
+            and not u and tx.startswith('txr_') and oo in ('', '0', 'false'))
+    if senv == 'dev':
+        return (m in ('', 'test') and k.startswith(('sk_test_', 'rk_test_')) and w.startswith('whsec_')
+            and not u and tx.startswith('txr_') and oo in ('', '1', 'true'))
+    return not k.startswith(('sk_live_', 'rk_live_')) and m != 'live'
 
 def _local_secret_flags(stack_dir:str, pid:str, senv:str='local')->dict[str, bool]:
     flags, vals = {}, {}
@@ -189,16 +196,19 @@ def _local_secret_flags(stack_dir:str, pid:str, senv:str='local')->dict[str, boo
             k, v = ln.split('=', 1)
             k, v = k.strip(), v.strip().strip('"').strip("'")
             flags[k] = flags.get(k, False) or bool(v)
-            if k in ('EASE_OWNER_ISSUER', 'EASE_OIDC_ISSUER', 'EASE_PADDLE_ENVIRONMENT', 'EASE_PADDLE_API_BASE_URL') and v: vals[k] = v
+            if k in _STRIPE_FLAG_KEYS and v: vals[k] = v
     if pid == 'core':
         flags['__OWNER_ISSUER_MATCH__'] = bool(vals.get('EASE_OWNER_ISSUER')) and vals.get('EASE_OWNER_ISSUER') == vals.get('EASE_OIDC_ISSUER')
-        if 'EASE_PADDLE_ENVIRONMENT' in vals or 'EASE_PADDLE_API_BASE_URL' in vals:
-            flags['__PADDLE_SEEN__'] = True
-            flags['__PADDLE_ENV_OK__'] = _paddle_env_ok(senv, vals.get('EASE_PADDLE_ENVIRONMENT', ''), vals.get('EASE_PADDLE_API_BASE_URL', ''), bool(flags.get('EASE_PADDLE_WEBHOOK_SECRET')))
+        if any(k in vals for k in _STRIPE_FLAG_KEYS[2:]):
+            flags['__STRIPE_SEEN__'] = True
+            args = [vals.get(k, '') for k in _STRIPE_FLAG_KEYS[2:]]
+            flags['__STRIPE_ENV_OK__'] = _stripe_env_ok(senv, *args)
     return flags
 
 _REMOTE_SECRET_PY = r"""import glob, sys
 sec_glob, pid, senv = sys.argv[1], sys.argv[2], sys.argv[3]
+keys = ('EASE_OWNER_ISSUER', 'EASE_OIDC_ISSUER', 'EASE_STRIPE_MODE', 'EASE_STRIPE_SECRET_KEY',
+    'EASE_STRIPE_WEBHOOK_SECRET', 'EASE_STRIPE_API_BASE_URL', 'EASE_STRIPE_TAX_RATE_ID', 'EASE_BILLING_OWNER_ONLY')
 seen, vals = {}, {}
 for f in sorted(glob.glob(sec_glob)):
     for l in open(f):
@@ -207,13 +217,20 @@ for f in sorted(glob.glob(sec_glob)):
         k, v = l.split('=', 1)
         k, v = k.strip(), v.strip().strip(chr(34) + chr(39))
         seen[k] = seen.get(k, False) or bool(v)
-        if k in ('EASE_OWNER_ISSUER', 'EASE_OIDC_ISSUER', 'EASE_PADDLE_ENVIRONMENT', 'EASE_PADDLE_API_BASE_URL') and v: vals[k] = v
+        if k in keys and v: vals[k] = v
 if pid == 'core':
     seen['__OWNER_ISSUER_MATCH__'] = bool(vals.get('EASE_OWNER_ISSUER')) and vals.get('EASE_OWNER_ISSUER') == vals.get('EASE_OIDC_ISSUER')
-    if 'EASE_PADDLE_ENVIRONMENT' in vals or 'EASE_PADDLE_API_BASE_URL' in vals:
-        p, u, hw = vals.get('EASE_PADDLE_ENVIRONMENT', '').lower(), vals.get('EASE_PADDLE_API_BASE_URL', '').lower(), bool(seen.get('EASE_PADDLE_WEBHOOK_SECRET'))
-        seen['__PADDLE_SEEN__'] = True
-        seen['__PADDLE_ENV_OK__'] = (p == 'live' and 'sandbox' not in u and 'paddle-mock' not in u and hw) if senv == 'prod' else (p == 'sandbox' and hw if senv == 'dev' else p != 'live')
+    if any(k in vals for k in keys[2:]):
+        m, k, w, u, tx, oo = (vals.get('EASE_STRIPE_MODE', '').lower(), vals.get('EASE_STRIPE_SECRET_KEY', ''),
+            vals.get('EASE_STRIPE_WEBHOOK_SECRET', ''), vals.get('EASE_STRIPE_API_BASE_URL', '').lower(),
+            vals.get('EASE_STRIPE_TAX_RATE_ID', ''), vals.get('EASE_BILLING_OWNER_ONLY', '').lower())
+        seen['__STRIPE_SEEN__'] = True
+        if senv == 'prod':
+            ok = m in ('', 'live') and k.startswith(('sk_live_', 'rk_live_')) and w.startswith('whsec_') and not u and tx.startswith('txr_') and oo in ('', '0', 'false')
+        elif senv == 'dev':
+            ok = m in ('', 'test') and k.startswith(('sk_test_', 'rk_test_')) and w.startswith('whsec_') and not u and tx.startswith('txr_') and oo in ('', '1', 'true')
+        else: ok = not k.startswith(('sk_live_', 'rk_live_')) and m != 'live'
+        seen['__STRIPE_ENV_OK__'] = ok
 for k, v in sorted(seen.items()): print(f'{k}={int(v)}')
 """
 
@@ -221,7 +238,8 @@ def _remote_secret_flags(senv:str, stack_dir:str, pid:str, *, node:str, open_ssh
     sec_glob = f'{stack_dir.rstrip("/")}/secrets/{senv}/{pid}*.env'
     res = ssh_run(['python3', '-c', _REMOTE_SECRET_PY, sec_glob, pid, senv], env=senv, node=node, open_ssh=open_ssh, ops_token=ops_token, check=False, runner=runner)
     if res['returncode'] != 0: return {}, (res.get('stderr') or res.get('stdout') or '').strip()[:200]
-    return _parse_key_flags(res.get('stdout', '')), '' 
+    return _parse_key_flags(res.get('stdout', '')), ''
+
 
 # %% #ac8b0aa0
 def secrets_check(
@@ -250,15 +268,15 @@ def secrets_check(
         missing = [k for k in expected if k not in flags]
         empty = [k for k in expected if k in flags and not flags[k]]
         owner_mismatch = pid == 'core' and 'EASE_OWNER_ISSUER' not in missing and 'EASE_OWNER_ISSUER' not in empty and not flags.get('__OWNER_ISSUER_MATCH__', False)
-        paddle_mismatch = pid == 'core' and flags.get('__PADDLE_SEEN__', False) and not flags.get('__PADDLE_ENV_OK__', False)
-        st = 'PASS' if not missing and not empty and not owner_mismatch and not paddle_mismatch else 'FAIL'
+        stripe_mismatch = pid == 'core' and flags.get('__STRIPE_SEEN__', False) and not flags.get('__STRIPE_ENV_OK__', False)
+        st = 'PASS' if not missing and not empty and not owner_mismatch and not stripe_mismatch else 'FAIL'
         if st != 'PASS':
-            extra = (', EASE_OWNER_ISSUER!=EASE_OIDC_ISSUER' if owner_mismatch else '') + (f', paddle env mismatch for {senv}' if paddle_mismatch else '')
+            extra = (', EASE_OWNER_ISSUER!=EASE_OIDC_ISSUER' if owner_mismatch else '') + (f', stripe env mismatch for {senv}' if stripe_mismatch else '')
             issues.append(f'{pid}: missing={len(missing)}, empty={len(empty)}{extra}')
         row = dict(product=pid, status=st, expected=len(expected), present=len(expected) - len(missing) - len(empty), missing=missing, empty=empty)
         if pid == 'core':
             row['owner_issuer_match'] = bool(flags.get('__OWNER_ISSUER_MATCH__', False))
-            if flags.get('__PADDLE_SEEN__', False): row['paddle_env_ok'] = bool(flags.get('__PADDLE_ENV_OK__', False))
+            if flags.get('__STRIPE_SEEN__', False): row['stripe_env_ok'] = bool(flags.get('__STRIPE_ENV_OK__', False))
         results.append(row)
     return dict(env=senv, status='PASS' if not issues and results else ('WARN' if not results else 'FAIL'),
         products=results, issues=issues)

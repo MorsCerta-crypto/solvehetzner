@@ -328,9 +328,9 @@ def _local_backing_services(ws:Path, env_dir:str, wh_url:str, auth_host:str, cor
     svcs['llm-mock'] = dict(image=STACK_IMAGES['python'], restart='unless-stopped', command=['python', '/bootstrap/llm_mock.py'],
         volumes=['./bootstrap:/bootstrap:ro'], networks=['ease-internal'],
         healthcheck=_http_healthcheck(8090, '/health', 'llm-mock', interval='5s', retries=20))
-    svcs['paddle-mock'] = dict(image=STACK_IMAGES['python'], restart='unless-stopped', command=['python', '/bootstrap/paddle_mock.py'],
-        ports=['127.0.0.1:18091:8091'], env_file=[f'{env_dir}/paddle-mock.env'], volumes=['./bootstrap:/bootstrap:ro'],
-        networks=['ease-internal'], healthcheck=_http_healthcheck(8091, '/health', 'paddle-mock', interval='5s', retries=20))
+    svcs['stripe-mock'] = dict(image=STACK_IMAGES['python'], restart='unless-stopped', command=['python', '/bootstrap/stripe_mock.py'],
+        ports=['127.0.0.1:18091:8091'], env_file=[f'{env_dir}/stripe-mock.env'], volumes=['./bootstrap:/bootstrap:ro'],
+        networks=['ease-internal'], healthcheck=_http_healthcheck(8091, '/health', 'stripe-mock', interval='5s', retries=20))
     svcs['bootstrap-db'] = dict(image=STACK_IMAGES['postgres'], restart='no', env_file=[f'{env_dir}/bootstrap-db.env'],
         command=['psql', '-v', 'ON_ERROR_STOP=1', '-f', '/bootstrap/init-db.sql'], volumes=['./bootstrap:/bootstrap:ro'],
         networks=['ease-internal'], depends_on=dict(postgres=dict(condition='service_healthy')))
@@ -374,7 +374,7 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
     if is_local:
         blocks.append(f'{_env_host(f"mail.{domain}", env)} {{\n{tls_line}  reverse_proxy mailpit:8025\n}}')
         blocks.append(f'{_env_host(f"s3.{domain}", env)} {{\n{tls_line}  reverse_proxy s3:8333\n}}')
-        blocks.append(f'{_env_host(f"paddle.{domain}", env)} {{\n{tls_line}  reverse_proxy paddle-mock:8091\n}}')
+        blocks.append(f'{_env_host(f"stripe.{domain}", env)} {{\n{tls_line}  reverse_proxy stripe-mock:8091\n}}')
     else:
         blocks.append(f'{pypi_host} {{\n  basic_auth {{\n    {{$PYPI_USER}} {{$PYPI_HASH}}\n  }}\n  reverse_proxy pypi-proxy:8080 {{\n    header_up -Authorization\n  }}\n}}')
         blocks.append(f'{_env_host(f"ntfy.{domain}", env)} {{\n  reverse_proxy http://{obs_ip}:2586\n}}')
@@ -404,7 +404,7 @@ def _product_deps(p:dict, env:str, has_core:bool, has_lg:bool)->dict:
         if is_core:
             deps = {'bootstrap-zitadel': dict(condition='service_completed_successfully'), 'postgres': dict(condition='service_healthy'),
                 's3': dict(condition='service_healthy'), 'mailpit': dict(condition='service_healthy'),
-                'paddle-mock': dict(condition='service_healthy')}
+                'stripe-mock': dict(condition='service_healthy')}
         else:
             deps = {'bootstrap-core': dict(condition='service_completed_successfully'), 'postgres': dict(condition='service_healthy'),
                 's3': dict(condition='service_healthy')}
@@ -477,7 +477,7 @@ def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_ur
     is_local, imgs = env == 'local', {**STACK_IMAGES, **(image_overrides or {})}
     caddy_vols = ['./Caddyfile:/etc/caddy/Caddyfile:ro', 'caddy_data:/data', 'caddy_config:/config'] + (['./certs:/certs:ro'] if is_local else []) + ([f'./certs/admin-ca.pem:{_ADMIN_CA_CADDY_PATH}:ro'] if admin_mtls else [])
     caddy_aliases = [auth_host, _env_host(f'mail.{domain}', 'local'), _env_host(f's3.{domain}', 'local'),
-        _env_host(f'paddle.{domain}', 'local')] if is_local else []
+        _env_host(f'stripe.{domain}', 'local')] if is_local else []
     caddy = dict(image=imgs['caddy'], restart='unless-stopped', ports=['127.0.0.1:80:80', '127.0.0.1:443:443'] if is_local else ['80:80', '443:443'],
         volumes=caddy_vols, networks={'ease-internal': dict(aliases=caddy_aliases)} if is_local else ['ease-internal'])
     if not is_local: caddy['env_file'] = [f'{env_dir}/caddy.env']

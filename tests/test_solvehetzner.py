@@ -330,14 +330,14 @@ def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
     assert set(res['products']) == {'core', 'steuer'}
     comp = yaml.safe_load((sdir / 'compose.yaml').read_text())
     svcs = comp['services']
-    for name in ('postgres', 's3', 'mailpit', 'greenmail', 'zitadel', 'llm-mock', 'paddle-mock', 'bootstrap-db', 'bootstrap-zitadel',
+    for name in ('postgres', 's3', 'mailpit', 'greenmail', 'zitadel', 'llm-mock', 'stripe-mock', 'bootstrap-db', 'bootstrap-zitadel',
         'bootstrap-core', 'core', 'core-migrate', 'core-monitor',
         'ease-llm-relay', 'llm-relay-migrate', 'caddy',
         'backup-runner', 'uptime-kuma', 'grafana', 'loki', 'steuer', 'steuer-migrate', 'steuer-encrypted-documents', 'clamav'):
         assert name in svcs
     core_env = dict(ln.split('=', 1) for ln in (sdir / 'env' / 'core.env').read_text().splitlines() if '=' in ln)
     cw_env = dict(ln.split('=', 1) for ln in (sdir / 'env' / 'core-worker.env').read_text().splitlines() if '=' in ln)
-    assert core_env['EASE_PADDLE_ENVIRONMENT'] == 'sandbox' and core_env['EASE_PADDLE_API_BASE_URL'] == 'http://paddle-mock:8091'
+    assert core_env['EASE_STRIPE_MODE'] == 'test' and core_env['EASE_STRIPE_API_BASE_URL'] == 'http://stripe-mock:8091'
     assert core_env['EASE_EMAIL_REPLY_TO'] == 'support@ease-ai.de' and cw_env['EASE_EMAIL_REPLY_TO'] == 'support@ease-ai.de'
     assert core_env['EASE_CATALOGUE_URL'] == 'https://local.ease-ai.de' and cw_env['EASE_CATALOGUE_URL'] == 'https://local.ease-ai.de'
     assert core_env['EASE_METRICS_TOKEN'] and cw_env['EASE_METRICS_TOKEN'] == core_env['EASE_METRICS_TOKEN']
@@ -345,10 +345,11 @@ def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
     alloy_txt = (sdir / 'config.alloy').read_text()
     assert 'prometheus.scrape "products"' in alloy_txt and '"__address__" = "core:8000"' in alloy_txt and 'sys.env("EASE_METRICS_TOKEN")' in alloy_txt
     assert "'contact:submit'" in (sdir / 'bootstrap' / 'bootstrap_core.py').read_text()
-    assert core_env['EASE_PADDLE_JS_URL'] == 'https://paddle.local.ease-ai.de/paddle/v2/paddle.js'
-    assert cw_env['EASE_PADDLE_API_BASE_URL'] == 'http://paddle-mock:8091' and 'EASE_PADDLE_JS_URL' not in cw_env
-    assert 'paddle.local.ease-ai.de' in (sdir / 'Caddyfile').read_text() and (sdir / 'bootstrap' / 'paddle_mock.py').is_file()
-    assert json.loads((sdir / 'live-config.json').read_text())['paddle_mock_url'] == 'http://127.0.0.1:18091'
+    assert "'enabled', 'running'" in (sdir / 'bootstrap' / 'bootstrap_core.py').read_text()
+    assert core_env['EASE_STRIPE_TAX_RATE_ID'] == 'txr_local_de_vat_19' and core_env['EASE_BILLING_OWNER_ONLY'] == '0'
+    assert cw_env['EASE_STRIPE_API_BASE_URL'] == 'http://stripe-mock:8091' and cw_env['EASE_STRIPE_SECRET_KEY'].startswith('sk_test_local_')
+    assert 'stripe.local.ease-ai.de' in (sdir / 'Caddyfile').read_text() and (sdir / 'bootstrap' / 'stripe_mock.py').is_file()
+    assert json.loads((sdir / 'live-config.json').read_text())['stripe_mock_url'] == 'http://127.0.0.1:18091'
     assert core_env['S3_REGION'] == 'fsn1' and core_env['MISTRAL_BASE_URL'] == 'http://ease-llm-relay:8095/mistral/v1'
     assert core_env['VERTEX_AI_BASE_URL'] == 'http://ease-llm-relay:8095/vertex'
     assert 'MISTRAL_UPSTREAM_URL=http://llm-mock:8090/v1' in (sdir / 'env' / 'llm-relay.env').read_text()
@@ -503,7 +504,7 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert 'EASE_EMAIL_PROVIDER=smtp' in st_env and 'EASE_SMTP_HOST=mailpit' in st_env and 'EASE_SMTP_CA_FILE=/etc/ease/mailpit-ca.crt' in st_env
     assert (app_d / 'certs' / 'root.crt').is_file() and (app_d / 'secrets' / 'dev' / 'mailpit.env').is_file()
     assert not (app_d / 'mail-relay.toml').exists()
-    assert not (app_d / 'secrets' / 'dev' / 'paddle-mock.env').exists()
+    assert not (app_d / 'secrets' / 'dev' / 'stripe-mock.env').exists()
     assert '10.24.0.200:5432/ease_llm_relay' in (app_d / 'secrets' / 'dev' / 'ease-llm-relay-migrate.env').read_text()
     assert json.loads((app_d / 'llm-relay.json').read_text())['products']['steuer']['monthly_eur'] == 25.0
     assert 'ZITADEL_FIRSTINSTANCE_LOGINCLIENTPATPATH=/zitadel-init/login-client.pat' in (app_d / 'secrets' / 'dev' / 'zitadel.env').read_text()
@@ -622,59 +623,90 @@ def test_obs_stack_alloy_and_backup_heartbeat(tmp_path):
             dump_fn=lambda _: b'PGDMP', heartbeat_url='https://kuma.local/api/push/fail')
         assert bkp_fail['heartbeat_ok'] is False and bkp_fail['key'] in s3.objs
 
-def test_paddle_mock_server():
+def test_stripe_mock_server():
     import hashlib, hmac, re
-    from solvehetzner.paddle_mock import PaddleMockState, make_handler as make_paddle_handler
+    from solvehetzner.stripe_mock import StripeMockState, make_handler as make_stripe_handler
     delivered = []
-    secret = 'pdl_ntfset_testsecret'
+    secret = 'whsec_testsecret'
     def _sender(url, raw, hdrs):
         delivered.append((url, raw, hdrs))
         return 200
-    state = PaddleMockState(webhook_url='http://core:8000/webhooks/paddle', webhook_secret=secret, webhook_sender=_sender)
-    srv = ThreadingHTTPServer(('127.0.0.1', 0), make_paddle_handler(state))
+    state = StripeMockState(webhook_url='http://core:8000/webhooks/stripe', webhook_secret=secret, webhook_sender=_sender)
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), make_stripe_handler(state))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         base = f'http://127.0.0.1:{srv.server_address[1]}'
         assert httpx.get(f'{base}/health').json() == {'status': 'ok'}
-        js = httpx.get(f'{base}/paddle/v2/paddle.js').text
-        assert 'window.Paddle' in js and 'Checkout' in js and '<style' not in js
-        p1 = dict(id='pri_01basicmonthly', status='active', unit_price=dict(amount='4900', currency_code='EUR'),
-            billing_cycle=dict(interval='month', frequency=1), tax_mode='external', trial_period=None,
-            unit_price_overrides=[], quantity=dict(minimum=1, maximum=1))
-        p2 = dict(id='pri_02promonthly', status='active', unit_price=dict(amount='9900', currency_code='EUR'),
-            billing_cycle=dict(interval='month', frequency=1), tax_mode='external', trial_period=None,
-            unit_price_overrides=[], quantity=dict(minimum=1, maximum=1))
+        p1 = dict(id='price_01basicmonthly', active=True, unit_amount=4900, currency='eur',
+            recurring=dict(interval='month', interval_count=1), tax_behavior='exclusive')
+        p2 = dict(id='price_02promonthly', active=True, unit_amount=9900, currency='eur',
+            recurring=dict(interval='month', interval_count=1), tax_behavior='exclusive')
         assert httpx.post(f'{base}/__control/prices', json=dict(prices=[p1, p2])).status_code == 200
-        assert httpx.get(f'{base}/prices/{p1["id"]}').json()['data']['id'] == p1['id']
-        cust = httpx.post(f'{base}/customers', json=dict(email='billing@local.ease-ai.de', name='Org', custom_data=dict(organisation_id='org-1'))).json()['data']
-        assert re.fullmatch(r'ctm_[a-z0-9]{26}', cust['id'])
-        assert len(httpx.get(f'{base}/customers', params=dict(email='billing@local.ease-ai.de')).json()['data']) == 1
-        prev = httpx.post(f'{base}/transactions/preview', json=dict(currency_code='EUR', items=[dict(price_id=p1['id'], quantity=1)])).json()['data']
-        assert int(prev['details']['totals']['total']) == 4900 + (4900 * 19 // 100)
-        txn = httpx.post(f'{base}/transactions', json=dict(currency_code='EUR', customer_id=cust['id'],
-            items=[dict(price_id=p1['id'], quantity=1)], custom_data=dict(operation_id='op-1'))).json()['data']
-        assert re.fullmatch(r'txn_[a-z0-9]{26}', txn['id']) and txn['status'] == 'ready'
-        done = httpx.post(f'{base}/checkout/{txn["id"]}/complete', json={}).json()
-        sub_id = done['subscription_id']
-        assert done['ok'] and re.fullmatch(r'sub_[a-z0-9]{26}', sub_id) and len(delivered) == 1
-        url, raw, hdrs = delivered[-1]
-        assert url == 'http://core:8000/webhooks/paddle'
-        parts = dict(p.split('=', 1) for p in hdrs['Paddle-Signature'].split(';'))
-        expected = hmac.new(secret.encode(), parts['ts'].encode() + b':' + raw, hashlib.sha256).hexdigest()
-        assert hmac.compare_digest(expected, parts['h1']) and json.loads(raw)['event_type'] == 'transaction.completed'
-        up = httpx.patch(f'{base}/subscriptions/{sub_id}', json=dict(items=[dict(price_id=p2['id'], quantity=1)],
-            proration_billing_mode='prorated_immediately', custom_data=dict(operation_id='op-2'))).json()['data']
-        assert up['items'][0]['price_id'] == p2['id'] and len(delivered) == 2
-        ps = httpx.post(f'{base}/customers/{cust["id"]}/portal-sessions', json=dict(subscription_ids=[sub_id])).json()['data']
-        sid = ps['id']
-        assert f'/portal/{sid}' in ps['urls']['general']['overview']
-        assert cust['id'] in httpx.get(f'{base}/portal/{sid}').text
-        adj = httpx.post(f'{base}/__control/adjustments', json=dict(transaction_id=txn['id'], action='refund')).json()['data']
-        assert re.fullmatch(r'adj_[a-z0-9]{26}', adj['id']) and len(delivered) == 3
-        assert len(httpx.get(f'{base}/adjustments', params=dict(id=adj['id'])).json()['data']) == 1
-        httpx.post(f'{base}/__control/fault', json=dict(method='GET', path_prefix='/prices/', status=503, remaining=1))
-        assert httpx.get(f'{base}/prices/{p1["id"]}').status_code == 503
-        assert httpx.get(f'{base}/prices/{p1["id"]}').status_code == 200
+        assert httpx.get(f'{base}/v1/prices/{p1["id"]}').json()['id'] == p1['id']
+        cust = httpx.post(f'{base}/v1/customers', data={'email': 'billing@local.ease-ai.de', 'name': 'Firma GmbH',
+            'address[country]': 'DE', 'metadata[organisation_id]': 'org-1'}).json()
+        assert re.fullmatch(r'cus_[a-z0-9]{16}', cust['id']) and cust['address']['country'] == 'DE'
+        assert len(httpx.get(f'{base}/v1/customers', params=dict(email='billing@local.ease-ai.de')).json()['data']) == 1
+        sess = httpx.post(f'{base}/v1/checkout/sessions', data={'customer': cust['id'], 'mode': 'subscription',
+            'line_items[0][price]': p1['id'], 'line_items[0][quantity]': '1', 'metadata[operation_id]': 'op-1'}).json()
+        assert sess['id'].startswith('cs_test_') and sess['status'] == 'open'
+        idem_hdr = {'Idempotency-Key': 'idem-cs-1'}
+        s_a = httpx.post(f'{base}/v1/checkout/sessions', headers=idem_hdr, data={'customer': cust['id'], 'mode': 'payment',
+            'line_items[0][price]': p1['id'], 'line_items[0][quantity]': '1'}).json()
+        s_b = httpx.post(f'{base}/v1/checkout/sessions', headers=idem_hdr, data={'customer': cust['id'], 'mode': 'payment',
+            'line_items[0][price]': p1['id'], 'line_items[0][quantity]': '1'}).json()
+        assert s_a['id'] == s_b['id'] and len(httpx.get(f'{base}/__control/state').json()['checkout_sessions']) == 2
+        page_html = httpx.get(f'{base}/checkout/{sess["id"]}').text
+        assert 'id="stripe-mock-pay"' in page_html and 'id="stripe-mock-cancel"' in page_html and 'id="stripe-mock-method-sepa"' in page_html
+        done = httpx.post(f'{base}/checkout/{sess["id"]}/complete', json=dict(payment_method='card')).json()
+        sub_id, inv_id = done['subscription_id'], done['invoice_id']
+        assert done['ok'] and sub_id.startswith('sub_') and len(delivered) == 3
+        url, raw, hdrs = delivered[0]
+        assert url == 'http://core:8000/webhooks/stripe'
+        parts = dict(p.split('=', 1) for p in hdrs['Stripe-Signature'].split(','))
+        expected = hmac.new(secret.encode(), parts['t'].encode() + b'.' + raw, hashlib.sha256).hexdigest()
+        assert hmac.compare_digest(expected, parts['v1']) and json.loads(raw)['type'] == 'checkout.session.completed'
+        exp_sess = httpx.get(f'{base}/v1/checkout/sessions/{sess["id"]}', params={'expand[]': ['invoice', 'subscription']}).json()
+        assert isinstance(exp_sess['invoice'], dict) and isinstance(exp_sess['subscription'], dict)
+        inv_line = exp_sess['invoice']['lines']['data'][0]
+        assert inv_line['tax_amounts'][0]['amount'] == round(4900 * 19 / 100) and inv_line['total'] == 4900 + round(4900 * 19 / 100)
+        si1 = exp_sess['subscription']['items']['data'][0]['id']
+        prev = httpx.post(f'{base}/v1/invoices/create_preview', data={'subscription': sub_id,
+            'subscription_details[items][0][price]': p2['id'], 'subscription_details[items][0][quantity]': '1',
+            'subscription_details[proration_behavior]': 'always_invoice'}).json()
+        assert prev['subtotal'] == 4900 + 9900 and prev['tax'] == round(4900 * 19 / 100) + round(9900 * 19 / 100)
+        up = httpx.post(f'{base}/v1/subscriptions/{sub_id}', data={'items[0][price]': p2['id'], 'items[0][quantity]': '1',
+            'proration_behavior': 'always_invoice', 'expand[0]': 'latest_invoice', 'metadata[operation_id]': 'op-2'}).json()
+        assert [i['price']['id'] for i in up['items']['data']] == [p1['id'], p2['id']] and isinstance(up['latest_invoice'], dict)
+        up2 = httpx.post(f'{base}/v1/subscriptions/{sub_id}', data={'items[0][id]': si1, 'items[0][deleted]': 'true',
+            'proration_behavior': 'none'}).json()
+        assert [i['price']['id'] for i in up2['items']['data']] == [p2['id']] and len(delivered) == 6
+        assert httpx.post(f'{base}/__control/config', json=dict(upgrade_pending=True)).status_code == 200
+        si2 = up2['items']['data'][0]['id']
+        pend = httpx.post(f'{base}/v1/subscriptions/{sub_id}', data={'items[0][id]': si2, 'items[0][deleted]': 'true',
+            'items[1][price]': p1['id'], 'items[1][quantity]': '1', 'proration_behavior': 'always_invoice',
+            'expand[0]': 'latest_invoice', 'metadata[organisation_id]': 'org-1'}).json()
+        pend_inv = pend['latest_invoice']
+        assert [i['price']['id'] for i in pend['items']['data']] == [p2['id']] and pend_inv['status'] == 'open'
+        inv_html = httpx.get(f'{base}/invoices/{pend_inv["id"]}').text
+        assert 'id="stripe-mock-pay"' in inv_html and 'id="stripe-mock-cancel"' in inv_html
+        paid_res = httpx.post(f'{base}/invoices/{pend_inv["id"]}/pay', json=dict(payment_method='card')).json()
+        assert paid_res['ok'] and '/organisations/org-1?tab=zahlungen' in paid_res['return_url']
+        after_pay = httpx.get(f'{base}/v1/subscriptions/{sub_id}').json()
+        assert [i['price']['id'] for i in after_pay['items']['data']] == [p1['id']]
+        assert httpx.post(f'{base}/__control/config', json=dict(upgrade_pending=False)).status_code == 200
+        ps = httpx.post(f'{base}/v1/billing_portal/sessions', data={'customer': cust['id'], 'return_url': 'https://core.local.ease-ai.de/account'}).json()
+        assert f"/portal/{ps['id']}" in ps['url'] and cust['id'] in httpx.get(f"{base}/portal/{ps['id']}").text
+        ref = httpx.post(f'{base}/__control/refunds', json=dict(invoice=inv_id)).json()
+        assert ref['id'].startswith('re_') and len(httpx.get(f'{base}/v1/refunds').json()['data']) == 1
+        disp = httpx.post(f'{base}/__control/disputes', json=dict(invoice=inv_id)).json()
+        assert disp['id'].startswith('dp_') and len(httpx.get(f'{base}/v1/disputes').json()['data']) == 1
+        ep = httpx.post(f'{base}/v1/webhook_endpoints', data={'url': 'https://core.dev.ease-ai.de/webhooks/stripe', 'enabled_events[0]': 'invoice.paid'}).json()
+        assert ep['id'].startswith('we_') and ep['secret']
+        assert httpx.delete(f'{base}/v1/subscriptions/{sub_id}').json()['status'] == 'canceled'
+        httpx.post(f'{base}/__control/fault', json=dict(method='GET', path_prefix='/v1/prices/', status=503, remaining=1))
+        assert httpx.get(f'{base}/v1/prices/{p1["id"]}').status_code == 503
+        assert httpx.get(f'{base}/v1/prices/{p1["id"]}').status_code == 200
         assert httpx.post(f'{base}/__control/reset', json=dict(keep_prices=True)).status_code == 200
         assert httpx.get(f'{base}/__control/state').json()['customers'] == []
         assert len(httpx.get(f'{base}/__control/state').json()['prices']) == 2
@@ -996,7 +1028,7 @@ async def test_phase3_upgrade_hardening(tmp_path):
     from solvehetzner.infra import rolling_reboot, secrets_check
     from solvehetzner.observability import inspect_runtime_drift
     from solvehetzner.ops import upgrade_zitadel
-    from solvehetzner.paddle_mock import PaddleMockState, sign_paddle_webhook
+    from solvehetzner.stripe_mock import StripeMockState, sign_stripe_webhook
 
     # 1. Zitadel upgrade orchestrator: pin guard, major-jump guard, prod confirm, override writes compose.yaml, auth failure keeps maintenance ON
     import shlex, subprocess, sys
@@ -1066,28 +1098,43 @@ async def test_phase3_upgrade_hardening(tmp_path):
     pitr_dry = db_pitr('2026-12-25T10:15:00Z', env='dev', dry_run=True)
     assert 'docker exec -u postgres "$PG_C" pgbackrest' in pitr_dry['command'] and '--type=time' in pitr_dry['command']
 
-    # 3. Paddle secrets env check + rsc webhook signature contract
+    # 3. Stripe secrets env check + faststripe webhook signature contract
     ws = tmp_path / 'ws'
     (ws / 'core' / 'ease').mkdir(parents=True)
-    (ws / 'core' / 'ease' / 'product.yaml').write_text("id: core\nhostname: core.ease-ai.de\nsecrets:\n  EASE_PADDLE_WEBHOOK_SECRET: req\n")
+    (ws / 'core' / 'ease' / 'product.yaml').write_text("id: core\nhostname: core.ease-ai.de\nsecrets:\n  EASE_STRIPE_SECRET_KEY: req\n  EASE_STRIPE_WEBHOOK_SECRET: req\n")
     (ws / 'secrets').mkdir()
-    base_env = 'EASE_OWNER_ISSUER=https://a\nEASE_OIDC_ISSUER=https://a\nEASE_OWNER_SUBJECT=s\nEASE_PADDLE_WEBHOOK_SECRET=whsec_1\n'
-    (ws / 'secrets' / 'core.env').write_text(base_env + 'EASE_PADDLE_ENVIRONMENT=sandbox\n')
+    base_env = 'EASE_OWNER_ISSUER=https://a\nEASE_OIDC_ISSUER=https://a\nEASE_OWNER_SUBJECT=s\nEASE_STRIPE_WEBHOOK_SECRET=whsec_1\n'
+    (ws / 'secrets' / 'core.env').write_text(base_env + 'EASE_STRIPE_MODE=test\nEASE_STRIPE_SECRET_KEY=sk_test_1\nEASE_STRIPE_TAX_RATE_ID=txr_1\n')
     assert secrets_check('local', product='core', workspace=ws, stack_dir=str(ws))['status'] == 'PASS'
-    (ws / 'secrets' / 'core.env').write_text(base_env + 'EASE_PADDLE_ENVIRONMENT=live\n')
+    (ws / 'secrets' / 'core.env').write_text(base_env + 'EASE_STRIPE_MODE=live\nEASE_STRIPE_SECRET_KEY=sk_live_1\n')
     assert secrets_check('local', product='core', workspace=ws, stack_dir=str(ws))['status'] == 'FAIL'
-    try: from ease_core.billing import verify_signature
-    except ImportError: verify_signature = None
-    if verify_signature:
+    from solvehetzner.infra import _stripe_env_ok
+    assert _stripe_env_ok('dev', 'test', 'sk_test_1', 'whsec_1', '', 'txr_1', '1')
+    assert _stripe_env_ok('dev', 'test', 'rk_test_1', 'whsec_1', '', 'txr_1', '1')
+    assert not _stripe_env_ok('dev', 'test', 'rk_live_1', 'whsec_1', '', 'txr_1', '1')
+    assert _stripe_env_ok('dev', 'test', 'sk_test_1', 'whsec_1', '', 'txr_1', '')
+    assert not _stripe_env_ok('dev', 'test', 'sk_test_1', 'whsec_1', 'http://stripe-mock:8091', 'txr_1', '1')
+    assert not _stripe_env_ok('dev', 'test', 'sk_test_1', 'whsec_1', '', 'txr_1', '0')
+    assert not _stripe_env_ok('dev', 'test', 'sk_test_1', 'whsec_1', '', 'txr_1', 'yes')
+    assert not _stripe_env_ok('dev', 'live', 'sk_live_1', 'whsec_1', '', 'txr_1', '1')
+    assert _stripe_env_ok('prod', 'live', 'sk_live_1', 'whsec_1', '', 'txr_1', '0')
+    assert _stripe_env_ok('prod', 'live', 'rk_live_1', 'whsec_1', '', 'txr_1', '0')
+    assert not _stripe_env_ok('prod', 'live', 'rk_test_1', 'whsec_1', '', 'txr_1', '0')
+    assert not _stripe_env_ok('prod', 'live', 'sk_live_1', 'whsec_1', '', 'txr_1', 'no')
+    assert not _stripe_env_ok('prod', 'live', 'sk_test_1', 'whsec_1', '', 'txr_1', '0')
+    assert not _stripe_env_ok('prod', 'live', 'sk_live_1', 'whsec_1', '', 'txr_1', '1')
+    try: from faststripe.core import verify_webhook
+    except ImportError: verify_webhook = None
+    if verify_webhook:
         delivered = []
-        pstate = PaddleMockState(webhook_url='http://core/webhooks/paddle', webhook_secret='whsec_contract',
+        sstate = StripeMockState(webhook_url='http://core/webhooks/stripe', webhook_secret='whsec_contract',
             webhook_sender=lambda u, b, h: (delivered.append((b, h)), 200)[1])
-        pstate.register_prices([dict(id='pri_1', unit_price=dict(amount='4900', currency_code='EUR'), billing_cycle=dict(interval='month', frequency=1))])
-        txn = pstate.create_transaction(dict(customer_id='ctm_1', items=[dict(price_id='pri_1', quantity=1)]))
-        pstate.complete_transaction(txn['id'])
+        sstate.register_prices([dict(id='price_1', unit_amount=4900, currency='eur', recurring=dict(interval='month', interval_count=1))])
+        sess = sstate.create_checkout_session(dict(customer='cus_1', mode='subscription', line_items=[dict(price='price_1', quantity=1)]))
+        sstate.complete_checkout(sess['id'])
         raw, hdrs = delivered[0]
-        assert verify_signature(raw, hdrs['Paddle-Signature'], 'whsec_contract')
-        assert verify_signature(b'{}', sign_paddle_webhook(b'{}', 'whsec_contract', ts=1700000000), 'whsec_contract', now=1700000010)
+        assert verify_webhook(raw, hdrs['Stripe-Signature'], 'whsec_contract')
+        assert verify_webhook(b'{}', sign_stripe_webhook(b'{}', 'whsec_contract'), 'whsec_contract')
 
     # 4. Runtime drift (digest mismatch incl. same :latest tag with different image IDs, reboot, .venv, stale SSH), doctor firewall check, and rolling_reboot
     def _drift_ssh(argv, inp, to):
