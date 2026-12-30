@@ -10,7 +10,7 @@ __all__ = ['ZITADEL_PAIR_REVISION', 'STACK_IMAGES', 'ENV_PROFILES', 'env_profile
            'publish_wheel', 'normalize_pkg']
 
 # %% #8d8b429d
-import base64, difflib, getpass, hashlib, io, json, os, re, shlex, struct, subprocess, time
+import base64, difflib, getpass, hashlib, io, json, os, re, shlex, struct, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 from importlib.resources import files as pkg_files
 from pathlib import Path
@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 import httpx, yaml
 from .storage import S3_ENDPOINTS, normalize_pkg, publish_wheel, s3_client as _make_s3_client
 from .remote import COMPOSE_FILE, REMOTE_APP_DIR, REMOTE_DB_DIR, REMOTE_OBS_DIR, normalize_env, target_nodes
+from .redact import redact
 
 # %% #91b85a3f
 _all_ = ['publish_wheel', 'normalize_pkg', 'ZITADEL_PAIR_REVISION', 'STACK_IMAGES', 'ENV_PROFILES']
@@ -390,8 +391,9 @@ def _local_backing_services(ws:Path, env_dir:str, wh_url:str, auth_host:str, cor
 _ADMIN_CA_CADDY_PATH = '/etc/caddy/admin-ca.pem'
 _DEV_GATE_BYPASS = '/health /health/* /robots.txt /login /auth/callback /logout /dev-gate /dev-gate/* /webhooks/stripe /metrics'
 
-def _dev_gate_block(is_core:bool)->str:
+def _dev_gate_block(is_core:bool, health_path:str='')->str:
     extra = ' /v1/* /admin /admin/*' if is_core else ''
+    if health_path and not health_path.startswith('/health') and health_path not in _DEV_GATE_BYPASS.split(): extra += f' {health_path}'
     return f'  @dev_gate {{\n    not path {_DEV_GATE_BYPASS}{extra}\n  }}\n  forward_auth @dev_gate http://core:8000 {{\n    uri /internal/caddy/dev-gate\n    header_up Host core:8000\n  }}\n'
 
 def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list, has_custom_domains:bool, domain:str,
@@ -409,8 +411,8 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
     else:
         blocks.append(f'{pypi_host} {{\n  basic_auth {{\n    {{$PYPI_USER}} {{$PYPI_HASH}}\n  }}\n  reverse_proxy pypi-proxy:8080 {{\n    header_up -Authorization\n  }}\n}}')
         blocks.append(f'{_env_host(f"ntfy.{domain}", env)} {{\n  reverse_proxy http://{obs_ip}:2586\n}}')
-    for host, pid, port in product_routes:
-        dev_gate = _dev_gate_block(pid == 'core') if is_dev else ''
+    for host, pid, port, *rest in product_routes:
+        dev_gate = _dev_gate_block(pid == 'core', rest[0] if rest else '') if is_dev else ''
         if pid == 'core' and admin_mtls:
             mtls_tls = f'  tls{" /certs/leaf.pem /certs/leaf.key" if is_local else ""} {{\n    client_auth {{\n      mode verify_if_given\n      trust_pool file {{\n        pem_file {_ADMIN_CA_CADDY_PATH}\n      }}\n    }}\n  }}\n'
             gate = '  @admin_unauth {\n    path /admin /admin/*\n    not expression `{tls_client_subject} != null && {tls_client_subject} != ""`\n  }\n  respond @admin_unauth 404\n'
@@ -422,7 +424,7 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
         if pid == 'core':
             acct_host = _env_host(f'account.{domain}', env)
             blocks.append(f'{acct_host} {{\n{tls_line}{robots_line}  redir / https://{host}/account 308\n  redir https://{host}{{uri}} 308\n}}')
-    if is_local and any(pid == 'kanzlei' for _, pid, _ in product_routes):
+    if is_local and any(r[1] == 'kanzlei' for r in product_routes):
         blocks.append(f'{_env_host(f"sites.{domain}", env)} {{\n{tls_line}  reverse_proxy kanzlei:8000\n}}')
     elif has_custom_domains and not is_local:
         route = '  route {\n    request_header -X-Ease-Upstream\n    forward_auth http://core:8000 {\n      uri /internal/caddy/route\n      header_up Host core:8000\n      copy_headers X-Ease-Upstream\n    }\n    reverse_proxy {http.request.header.X-Ease-Upstream} {\n      header_up -X-Ease-Upstream\n    }\n  }'
@@ -501,7 +503,7 @@ def _render_product_services(p:dict, *, env:str, is_local:bool, env_dir:str, reg
     elif env == 'dev': _apply_dev_mailpit_ca(svc)
     svcs[pid] = svc
     svcs.update(_render_worker_services(p, img, env_dir, env))
-    return svcs, (host, pid, port)
+    return svcs, (host, pid, port, hpath)
 
 # %% #80ab48cb
 def _render_infra_services(ws:Path, *, env:str, env_dir:str, registry:str, wh_url:str, auth_host:str,
@@ -831,12 +833,32 @@ def _persist_env_var(path:str|Path, key:str, val:str, *, remote:bool=False, env:
     os.replace(tmp, p)
 
 # %% #b47e22a3
-def _run_deploy_cmd(cmd:list[str], extra_env:dict, steps:list[str], *, dry_run:bool, runner):
+def _run_deploy_cmd(cmd:list[str], extra_env:dict, steps:list[str], *, dry_run:bool, runner, on_error=None):
     prefix = ' '.join(f'{k}={v}' for k, v in (extra_env or {}).items())
     steps.append(f'{prefix} ' + ' '.join(cmd) if prefix else ' '.join(cmd))
     if dry_run: return
-    if runner: runner(cmd, extra_env)
-    else: subprocess.run(cmd, check=True, env={**os.environ, **extra_env} if extra_env else None)
+    try:
+        if runner: runner(cmd, extra_env)
+        else: subprocess.run(cmd, check=True, env={**os.environ, **extra_env} if extra_env else None)
+    except Exception:
+        if on_error: on_error()
+        raise
+
+def _dump_deploy_logs(services:list[str], *, env:str='dev', remote:bool=False, node:str='app-1', app_host:str=None,
+    open_ssh:bool=False, ops_token:str=None, deploy_dir:str=REMOTE_APP_DIR, runner=None, ssh_runner=None, tail:int=50):
+    cmd = ['docker', 'compose', 'logs', '--no-color', f'--tail={int(tail)}', *services]
+    try:
+        if runner: res = runner(cmd, None)
+        elif remote:
+            from solvehetzner.remote import ssh_run
+            res = ssh_run(f'cd {shlex.quote(deploy_dir)} && {shlex.join(cmd)}', env=env, node=node, app_host=app_host,
+                open_ssh=open_ssh, ops_token=ops_token, check=False, runner=ssh_runner)
+        else:
+            cp = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            res = dict(stdout=cp.stdout, stderr=cp.stderr)
+        raw = '\n'.join(p for p in (res.get('stdout', ''), res.get('stderr', '')) if p) if isinstance(res, dict) else (res or '')
+        if raw: print(f'--- docker compose logs ({node}: {", ".join(services)}) ---\n{redact(str(raw))}', file=sys.stderr, flush=True)
+    except Exception: pass
 
 # %% #45104893
 def _resolve_product_meta(product:str, workspace:str|Path=None)->dict:
@@ -912,18 +934,17 @@ def deploy(product:str, digest:str, *, previous_digest:str=None, env:str='dev', 
     if not health_url and workspace and meta.get('hostname'): health_url = f"https://{_env_host(meta['hostname'], env)}{meta.get('health_path', '/health/ready')}"
     img_var, services, steps, rolled_back, updated_nodes = _image_env_var(product), [product, *workers], [], False, []
     tgt_nodes = target_nodes(env, node, role='app') if remote else ['local']
-    def _run_on(nd, cmd:list[str], extra_env:dict=None):
-        r = _compose_runner(env, remote=remote, node=nd, app_host=app_host, open_ssh=open_ssh,
-            ops_token=ops_token, deploy_dir=deploy_dir, runner=runner, ssh_runner=ssh_runner)
-        _run_deploy_cmd(cmd, extra_env, steps, dry_run=dry_run, runner=r)
+    rem_kw = dict(env=env, remote=remote, app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, ssh_runner=ssh_runner)
+    def _run_on(nd, cmd:list[str], extra_env:dict=None, *, on_error=None):
+        _run_deploy_cmd(cmd, extra_env, steps, dry_run=dry_run, on_error=on_error,
+            runner=_compose_runner(node=nd, deploy_dir=deploy_dir, runner=runner, **rem_kw))
     def _record(status:str, bkp_key:str=None):
         if dry_run or (history_path is None and not remote and (runner is not None or not Path(REMOTE_APP_DIR).is_dir())): return
         rec = dict(timestamp=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), env=env, product=product,
             old_digest=previous_digest, new_digest=digest, services=services, nodes=tgt_nodes, git_tag=git_tag,
             migration_applied=bool(mig_cmd), rollback_compatible=rb_compat, destructive=is_destr,
             pre_deploy_backup_key=bkp_key, operator=operator or os.environ.get('USER') or getpass.getuser(), status=status)
-        _append_deploy_history(rec, history_path=history_path or _DEPLOY_HISTORY_FILE, env=env, remote=remote, node=tgt_nodes[0],
-            app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, ssh_runner=ssh_runner)
+        _append_deploy_history(rec, history_path=history_path or _DEPLOY_HISTORY_FILE, node=tgt_nodes[0], **rem_kw)
     def _rollback():
         nonlocal rolled_back
         if not previous_digest: raise RuntimeError('Healthcheck failed; cannot rollback without previous_digest.')
@@ -939,16 +960,15 @@ def deploy(product:str, digest:str, *, previous_digest:str=None, env:str='dev', 
     try:
         for i, nd in enumerate(tgt_nodes):
             if i > 0: _run_on(nd, ['docker', 'pull', digest])
-            _run_on(nd, ['docker', 'compose', 'up', '-d', '--wait', '--no-deps', *services], {img_var: digest})
+            _run_on(nd, ['docker', 'compose', 'up', '-d', '--wait', '--no-deps', *services], {img_var: digest},
+                on_error=lambda: _dump_deploy_logs(services, node=nd, deploy_dir=deploy_dir, runner=runner, **rem_kw))
             updated_nodes.append(nd)
             if (health_url or worker_health_fn) and not dry_run:
                 _verify_and_activate(hc, product, digest, env, health_url, None, service_token, _rollback,
                     retries=health_retries, backoff=health_backoff, sleep_fn=sleep_fn, worker_health_fn=worker_health_fn)
         if not dry_run and (env_file is not None or runner is None):
             target_env = env_file if env_file is not None else (f'{deploy_dir.rstrip("/")}/.env' if remote else Path('.env'))
-            for nd in tgt_nodes:
-                _persist_env_var(target_env, img_var, digest, remote=remote, env=env, node=nd, app_host=app_host,
-                    open_ssh=open_ssh, ops_token=ops_token, ssh_runner=ssh_runner)
+            for nd in tgt_nodes: _persist_env_var(target_env, img_var, digest, node=nd, **rem_kw)
         if rsc_url and not dry_run: _verify_and_activate(hc, product, digest, env, None, rsc_url, service_token, _rollback)
     except Exception:
         _record('rolled_back' if rolled_back else 'failed', bkp_key)

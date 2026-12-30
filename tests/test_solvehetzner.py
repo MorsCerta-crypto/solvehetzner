@@ -1355,6 +1355,8 @@ async def test_dev_prod_env_profiles_access_gate_and_low_footprint(tmp_path):
     assert 'header X-Robots-Tag "noindex, nofollow, noarchive"' in dev_cf
     assert 'uri /internal/caddy/dev-gate' in dev_cf and 'forward_auth @dev_gate http://core:8000' in dev_cf
     assert '/v1/* /admin /admin/*' in dev_cf
+    from solvehetzner.ops import _dev_gate_block
+    assert '/api/v2/ready' in _dev_gate_block(False, '/api/v2/ready') and '/health/ready' not in _dev_gate_block(False, '/health/ready')
     assert 'ease-ai.de, www.ease-ai.de {' not in dev_cf
     assert 'ease-ai.de, www.ease-ai.de {' in render_stack(ws, env='dev', bind_apex_to_dev=True)['caddyfile']
 
@@ -1383,3 +1385,31 @@ async def test_dev_prod_env_profiles_access_gate_and_low_footprint(tmp_path):
         assert route.calls[0].request.headers['authorization'] == 'Bearer tok-dev'
     cli_out = json.loads(await run_cli('ops', subop='invite-dev-user', email='qa@example.de', products='steuer,docs', days=7, env='dev', dry_run=True, as_json=True))
     assert cli_out['dry_run'] is True and cli_out['products'] == ['steuer', 'docs'] and cli_out['days'] == 7
+
+
+def test_deploy_dumps_redacted_container_logs_on_up_failure(monkeypatch, capsys):
+    import subprocess
+    digest = 'ghcr.io/morscerta-crypto/steuer@sha256:' + 'a' * 64
+    seen = []
+    def _fake_subproc(cmd, **kw):
+        seen.append(cmd)
+        if cmd[:3] == ['docker', 'compose', 'up']: raise subprocess.CalledProcessError(1, cmd)
+        if cmd[:3] == ['docker', 'compose', 'logs']:
+            return subprocess.CompletedProcess(cmd, 0, stdout='Denied: invalid_service for user@example.de Bearer secret-tok-1234567890', stderr='')
+        return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+    monkeypatch.setattr(subprocess, 'run', _fake_subproc)
+    with pytest.raises(subprocess.CalledProcessError): deploy('steuer', digest, env='dev', worker_services=['steuer-encrypted-documents'])
+    err = capsys.readouterr().err
+    assert ['docker', 'compose', 'logs', '--no-color', '--tail=50', 'steuer', 'steuer-encrypted-documents'] in seen
+    assert 'Denied: invalid_service' in err and 'user@example.de' not in err and 'secret-tok-1234567890' not in err
+
+    ssh_calls = []
+    def _fake_ssh(argv, inp, to):
+        cmd = argv[-1]
+        ssh_calls.append(cmd)
+        if 'docker compose up' in cmd: return dict(returncode=1, stdout='', stderr='unhealthy')
+        if 'docker compose logs' in cmd: raise RuntimeError('log fetch failed')
+        return dict(returncode=0, stdout='', stderr='')
+    with pytest.raises(RuntimeError, match='unhealthy'):
+        deploy('steuer', digest, env='dev', worker_services=['steuer-encrypted-documents'], remote=True, app_host='1.2.3.4', ssh_runner=_fake_ssh)
+    assert any('docker compose logs --no-color --tail=50 steuer steuer-encrypted-documents' in c for c in ssh_calls)
