@@ -5,9 +5,9 @@
 # %% auto #0
 __all__ = ['ZITADEL_PAIR_REVISION', 'STACK_IMAGES', 'ENV_PROFILES', 'env_profile', 'check_stack_images', 'render_alloy_config',
            'discover_products', 'render_stack', 'render_obs_stack', 'default_product_db', 'deploy', 'deploy_history',
-           'rollback', 'maintenance', 'invite_dev_user', 'restart_service', 'sync_stack', 'encrypt_backup',
-           'decrypt_backup', 'backup_worm', 'restore_drill', 'restore_drill_local', 'render_sops_config',
-           'publish_wheel', 'normalize_pkg']
+           'rollback', 'maintenance', 'invite_dev_user', 'restart_service', 'sync_stack', 'product_service_specs',
+           'sync_core', 'encrypt_backup', 'decrypt_backup', 'backup_worm', 'restore_drill', 'restore_drill_local',
+           'render_sops_config', 'publish_wheel', 'normalize_pkg']
 
 # %% #8d8b429d
 import base64, difflib, getpass, hashlib, io, json, os, re, shlex, struct, subprocess, sys, time
@@ -1345,6 +1345,189 @@ def sync_stack(
             node_results[nd] = dict(drifted=drifted, applied=applied, ok=not drifted or applied, files=files)
     return dict(env=senv, role=role, stack_dir=tdir, nodes=tgt, apply=apply, drifted=any_drift,
         ok=(not any_drift) or apply, results=node_results)
+
+# %% #32185278
+_EXTRA_SERVICE_SPECS = (('webagent', 'webagent-reconcile', ('EASE_RECONCILE_SERVICE_TOKEN',), ('usage', 'jobs')),
+    ('visual-editing', 'visual-editing-email', ('EASE_EMAIL_TOKEN',), ('email', 'email:external')),
+    ('visual-editing', 'visual-editing-reconcile', ('EASE_RECONCILE_TOKEN',), ('usage', 'jobs')))
+
+def product_service_specs(
+    manifest:dict, # Parsed `product.yaml` manifest dict
+)->list[dict]:
+    "Derive expected `ease-core` service registrations (id suffix, env files, token vars, required scopes) from `manifest`."
+    pid, has_api = manifest.get('id'), bool(manifest.get('api'))
+    if not pid or pid == 'core': return []
+    web_suf = (manifest.get('web') or {}).get('environment_file_suffix')
+    web_files = [f'{pid}.env'] + ([f'{pid}-{web_suf}.env'] if web_suf else [])
+    web_scopes = ['identity', 'access', 'usage', 'email'] + (['api:access', 'api:usage'] if has_api else []) + (['contact:submit'] if pid == 'website' else [])
+    specs = [dict(service_suffix=f'{pid}-web', token_key=pid, env_files=web_files,
+        token_vars=('WEBSITE_SERVICE_TOKEN', 'EASE_SERVICE_TOKEN') if pid == 'website' else ('EASE_SERVICE_TOKEN',), scopes=web_scopes)]
+    for w in manifest.get('workers') or []:
+        wid = w.get('id')
+        if not wid: continue
+        ef = [_worker_env_file('', pid, w).lstrip('/')]
+        if 'privacy' in wid:
+            specs.append(dict(service_suffix=f'{pid}-{wid}', token_key=f'{pid}-{wid}', env_files=ef,
+                token_vars=('EASE_PRIVACY_SERVICE_TOKEN', 'EASE_WORKER_SERVICE_TOKEN', 'EASE_WORKER_TOKEN'),
+                scopes=['privacy:execute', 'privacy:journal']))
+        else:
+            has_priv = 'EASE_PRIVACY_SERVICE_TOKEN' in (w.get('secret_names') or [])
+            scopes = ['jobs', 'email:external', f'health:report:{wid}'] + (['api:usage', 'api:jobs'] if has_api else []) + (['privacy:execute', 'privacy:journal'] if has_priv else [])
+            specs.append(dict(service_suffix=f'{pid}-{wid}', token_key=f'{pid}-{wid}', env_files=ef,
+                token_vars=('EASE_WORKER_SERVICE_TOKEN', 'EASE_WORKER_TOKEN', 'EASE_PRIVACY_SERVICE_TOKEN'),
+                privacy_token_var='EASE_PRIVACY_SERVICE_TOKEN' if has_priv else '', scopes=scopes))
+    for target_pid, extra_k, tvars, scopes in _EXTRA_SERVICE_SPECS:
+        if pid == target_pid:
+            specs.append(dict(service_suffix=extra_k, token_key=extra_k, env_files=web_files, token_vars=tvars, scopes=list(scopes)))
+    return specs
+
+
+# %% #a12e80fc
+_REMOTE_SYNC_CORE_INNER_PY = r'''import asyncio, json, os, sys, yaml
+from ease_core.store import Denied, Store, digest
+import ease_core.registry
+from ease_sdk.manifest import ProductManifest
+
+cfg = json.load(sys.stdin)
+senv, apply = cfg['env'], bool(cfg['apply'])
+
+async def run():
+    out = {}
+    async with Store(os.environ['EASE_DATABASE_URL']) as store:
+        for item in cfg['products']:
+            pid, m = item['id'], ProductManifest.from_dict(yaml.safe_load(item['manifest_yaml']))
+            try: row = await store.product(pid)
+            except Denied: row = None
+            was_ready, prev_rev = (bool(row['ready']), row['deployed_candidate_id'] or '') if row else (False, '')
+            cur_m = {k: v for k, v in dict(row['manifest']).items() if k != 'lifecycle'} if row else None
+            new_m = {k: v for k, v in m.values.items() if k != 'lifecycle'}
+            m_drifted = (row is None) or (cur_m != new_m)
+            if apply and m_drifted:
+                await store.register_product(m)
+                if was_ready: await store.set_ready(pid, True)
+            async with store.transaction() as conn:
+                rows = [dict(r) for r in await conn.fetch('SELECT * FROM core_services WHERE product_id=$1 ORDER BY id', pid)]
+            by_hash, by_id = {r['token_hash']: r for r in rows}, {r['id']: r for r in rows}
+            svcs = []
+            for e in item['services']:
+                if e.get('skipped'):
+                    svcs.append(dict(id=f"{senv}-{e['service_suffix']}", skipped=e['skipped'], drifted=False, applied=False))
+                    continue
+                tok, default_id = e['token'], f"{senv}-{e['service_suffix']}"
+                th = digest(tok)
+                ex = by_hash.get(th) or by_id.get(default_id)
+                svc_id = ex['id'] if ex else default_id
+                cid = (ex['oidc_client_id'] if ex and ex['oidc_client_id'] else '') or (e.get('oidc_client_id') or '')
+                cur_sc = list(ex['scopes']) if ex else []
+                add_sc = [s for s in e['scopes'] if s not in cur_sc]
+                tgt_sc = cur_sc + add_sc
+                if 'identity' in tgt_sc and not cid:
+                    svcs.append(dict(id=svc_id, skipped='missing_oidc_client_id', drifted=False, applied=False))
+                    continue
+                s_drifted = (ex is None) or bool(add_sc) or (ex['token_hash'] != th) or (not ex['oidc_client_id'] and bool(cid))
+                if apply and s_drifted:
+                    await store.register_service(svc_id, pid, tok, cid, tgt_sc)
+                    upd = dict(id=svc_id, product_id=pid, token_hash=th, oidc_client_id=cid, scopes=tgt_sc, active=True)
+                    by_hash[th] = by_id[svc_id] = upd
+                svcs.append(dict(id=svc_id, missing=ex is None, drifted=s_drifted, applied=bool(apply and s_drifted),
+                    added_scopes=add_sc, scopes=tgt_sc, oidc_client_id=cid))
+            p_drifted = m_drifted or any(s['drifted'] for s in svcs)
+            out[pid] = dict(manifest_missing=row is None, manifest_drifted=m_drifted, manifest_applied=bool(apply and m_drifted),
+                ready=was_ready, deployed_candidate_id=prev_rev, drifted=p_drifted, services=svcs)
+    return out
+
+print(json.dumps(asyncio.run(run())))
+'''
+
+_REMOTE_SYNC_CORE_HOST_PY = r'''import json, pathlib, subprocess, sys
+cfg = json.load(sys.stdin)
+tdir, senv, compose_f = pathlib.Path(cfg['stack_dir']), cfg['env'], cfg['compose_file']
+sec_dir = tdir / 'secrets' / senv
+
+def _read_env(names):
+    for n in names:
+        p = sec_dir / n
+        if not p.is_file(): continue
+        out = {}
+        for ln in p.read_text(encoding='utf-8').splitlines():
+            s = ln.strip()
+            if not s or s.startswith('#') or '=' not in s: continue
+            k, v = s.split('=', 1)
+            out[k.strip()] = v.strip().strip('"').strip("'")
+        return out
+    return {}
+
+prods = []
+for p in cfg['products']:
+    pid = p['id']
+    web_env = _read_env(p['specs'][0]['env_files']) if p['specs'] else {}
+    cid = web_env.get('WEBSITE_OIDC_CLIENT_ID' if pid == 'website' else 'OIDC_CLIENT_ID', '')
+    if cid == 'pending-bootstrap': cid = ''
+    svcs = []
+    for sp in p['specs']:
+        env_map = _read_env(sp['env_files'])
+        tok = next((v for k in sp['token_vars'] if (v := env_map.get(k, '')) and v != 'pending-bootstrap'), '')
+        ptok = env_map.get(sp.get('privacy_token_var') or '', '')
+        if ptok == 'pending-bootstrap': ptok = ''
+        if ptok and tok and ptok != tok:
+            svcs.append(dict(service_suffix=sp['service_suffix'], token=tok, oidc_client_id=cid,
+                scopes=[s for s in sp['scopes'] if not s.startswith('privacy:')]))
+            svcs.append(dict(service_suffix=f"{sp['service_suffix']}-privacy", token=ptok, oidc_client_id=cid,
+                scopes=['privacy:execute', 'privacy:journal']))
+        elif tok or ptok:
+            svcs.append(dict(service_suffix=sp['service_suffix'], token=tok or ptok, oidc_client_id=cid, scopes=sp['scopes']))
+        else:
+            svcs.append(dict(service_suffix=sp['service_suffix'], skipped='missing_token'))
+    prods.append(dict(id=pid, manifest_yaml=p['manifest_yaml'], services=svcs))
+
+proc = subprocess.run(['docker', 'compose', '-f', compose_f, 'exec', '-T', 'core', '/app/.venv/bin/python', '-c', cfg['inner_py']],
+    cwd=str(tdir), input=json.dumps(dict(env=senv, apply=cfg['apply'], products=prods)).encode('utf-8'), capture_output=True, check=False)
+if proc.returncode != 0:
+    sys.stderr.write(proc.stderr.decode('utf-8', errors='replace'))
+    raise SystemExit(proc.returncode)
+print(proc.stdout.decode('utf-8', errors='replace').strip().splitlines()[-1])
+'''
+
+
+# %% #62e324b2
+def sync_core(
+    workspace:str|Path='.', # Workspace root containing `*/ease/product.yaml`
+    *, env:str='dev', # Target environment (`dev` or `prod`)
+    product:str|list[str]|set[str]=None, # Optional product ID(s) to sync (CSV, list, or set; default: all discovered)
+    node:str=None, # Target app node running `core` (defaults to primary app node for `env`)
+    stack_dir:str=REMOTE_APP_DIR, # Remote stack directory containing `compose.yaml` and `secrets/<env>/`
+    apply:bool=False, # Apply drifted manifests and service scopes (default: dry-run diff)
+    confirm:bool=False, # Required when `apply=True` on `env='prod'`
+    app_host:str=None, # Explicit bastion/app host
+    open_ssh:bool=False, # Temporarily open `/32` SSH rule via `ephemeral_ssh_access`
+    ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN` when `open_ssh=True`
+    include_stopped:bool=None, # Include stopped products (defaults to True on `dev` or when `product` is explicit)
+    runner=None, # Optional SSH runner hook for tests
+)->dict:
+    "Diff or declaratively sync `product.yaml` manifests and `core_services` scopes into remote `ease-core` without exposing secrets or dropping `ready`/`oidc_client_id`/extra scopes."
+    from contextlib import nullcontext
+    from solvehetzner.remote import ephemeral_ssh_access, ssh_run
+    senv = normalize_env(env)
+    if senv not in ('dev', 'prod'): raise ValueError(f"sync_core requires env 'dev' or 'prod', got {senv!r}")
+    if apply and senv == 'prod' and not confirm: raise RuntimeError('Refusing prod sync_core(apply=True) without confirm=True.')
+    pids = {p.strip() for p in (product.split(',') if isinstance(product, str) else (product or [])) if p.strip()}
+    inc_stopped = ((senv == 'dev') or bool(pids)) if include_stopped is None else include_stopped
+    prods = [p for p in discover_products(workspace, product_ids=pids or None, include_stopped=inc_stopped, always_include_core=False) if p['id'] != 'core']
+    missing_pids = sorted(pids - {p['id'] for p in prods})
+    if missing_pids: raise ValueError(f"Unknown product(s) in workspace {workspace}: {', '.join(missing_pids)}")
+    nd, tdir = target_nodes(senv, node, role='app')[0], stack_dir.rstrip('/')
+    payload = dict(env=senv, stack_dir=tdir, compose_file=COMPOSE_FILE, apply=bool(apply), inner_py=_REMOTE_SYNC_CORE_INNER_PY,
+        products=[dict(id=p['id'], manifest_yaml=p['manifest_path'].read_text(encoding='utf-8'), specs=product_service_specs(p['raw'])) for p in prods])
+    ctx = ephemeral_ssh_access(senv, ops_token=ops_token) if (open_ssh and runner is None) else nullcontext()
+    with ctx:
+        res = ssh_run(['python3', '-c', _REMOTE_SYNC_CORE_HOST_PY], env=senv, node=nd, app_host=app_host,
+            open_ssh=False, ops_token=ops_token, input_text=json.dumps(payload), runner=runner)
+    lines = [ln for ln in (res.get('stdout') or '').splitlines() if ln.strip()]
+    if not lines: raise RuntimeError(f"sync_core returned no output on {nd}: {(res.get('stderr') or '').strip()}")
+    summary = json.loads(lines[-1])
+    any_drift = any(v.get('drifted') for v in summary.values())
+    return dict(env=senv, node=nd, stack_dir=tdir, apply=bool(apply), drifted=any_drift, ok=(not any_drift) or bool(apply), products=summary)
+
 
 # %% #5beed875
 def _parse_major_version(text:str)->int|None:

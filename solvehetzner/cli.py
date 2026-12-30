@@ -81,6 +81,7 @@ deploy.rollback ops:rollback
 ops.maintenance ops:maintenance
 ops.restart ops:restart_service
 ops.sync-stack ops:sync_stack
+ops.sync-core ops:sync_core
 ops.upgrade-zitadel ops:upgrade_zitadel
 ops.invite-dev-user ops:invite_dev_user
 infra.tls-check infra:tls_check
@@ -296,7 +297,7 @@ def main(
     resize_fs:bool=False, # Run online `resize2fs` after volume resize
     validate_only:bool=False, # Validate Caddyfile without reloading
     allow_unbacked_volumes:bool=False, # Allow root-disk snapshot on servers with attached volumes (`create-snapshot`)
-    apply:bool=False, # Apply rendered stack config changes (`ops sync-stack`)
+    apply:bool=False, # Apply rendered stack config changes (`ops sync-stack`, `ops sync-core`)
     confirm:bool=False, # Explicit confirmation for destructive DB/restore/repair/prod-sync ops
     dry_run:bool=False, # Dry-run mutating ops without executing changes
 ):

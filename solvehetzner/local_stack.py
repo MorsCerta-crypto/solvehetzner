@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 import yaml
 from fastcore.script import call_parse
 from .ops import (_DEV_MAILPIT_CA_PATH, _env_host, _render_db_compose, _render_db_dockerfile, _render_pgbackrest_conf, backup_worm,
-    default_product_db, discover_products, env_profile, normalize_pkg, render_stack, restore_drill_local)
+    default_product_db, discover_products, env_profile, normalize_pkg, product_service_specs, render_stack, restore_drill_local)
 from .remote import COMPOSE_FILE
 
 # %% #477d11a4
@@ -499,30 +499,13 @@ MANIFEST_DIR = Path('/manifests')
 
 async def register_services(store, cfg, creds, registered):
     tokens = creds.get('service_tokens') or {}
-    for mf in sorted(MANIFEST_DIR.glob('*.yaml')):
-        raw = yaml.safe_load(mf.read_text()) or {}
-        pid = raw.get('id')
-        if not pid or pid == 'core' or pid not in registered or pid not in (cfg.get('products') or {}): continue
+    specs_by_pid = json.loads((MANIFEST_DIR / '_service_specs.json').read_text())
+    for pid, specs in sorted(specs_by_pid.items()):
+        if pid not in registered or pid not in (cfg.get('products') or {}): continue
         cid = ((cfg.get('products') or {}).get(pid) or {}).get('oidc_client_id', '')
-        has_api = bool(raw.get('api'))
-        if tokens.get(pid):
-            web_scopes = ['identity', 'access', 'usage', 'email'] + (['api:access', 'api:usage'] if has_api else []) + (['contact:submit'] if pid == 'website' else [])
-            await store.register_service(f'local-{pid}-web', pid, tokens[pid], cid, web_scopes)
-        for w in raw.get('workers') or []:
-            wid = w.get('id')
-            tok = tokens.get(f'{pid}-{wid}')
-            if not (wid and tok): continue
-            if 'privacy' in wid: scopes = ['privacy:execute', 'privacy:journal']
-            else:
-                scopes = ['jobs', 'email:external', f'health:report:{wid}'] + (['api:usage', 'api:jobs'] if has_api else [])
-                if 'EASE_PRIVACY_SERVICE_TOKEN' in (w.get('secret_names') or []):
-                    scopes += ['privacy:execute', 'privacy:journal']
-            await store.register_service(f'local-{pid}-{wid}', pid, tok, cid, scopes)
-        for target_pid, extra_k, scopes in (('webagent', 'webagent-reconcile', ['usage', 'jobs']),
-            ('visual-editing', 'visual-editing-email', ['email', 'email:external']),
-            ('visual-editing', 'visual-editing-reconcile', ['usage', 'jobs'])):
-            if pid == target_pid and tokens.get(extra_k):
-                await store.register_service(f'local-{extra_k}', pid, tokens[extra_k], cid, scopes)
+        for sp in specs:
+            tok = tokens.get(sp['token_key'])
+            if tok: await store.register_service(f"local-{sp['service_suffix']}", pid, tok, cid, sp['scopes'])
 
 async def seed_billing_catalog(store, registered):
     base = os.environ.get('EASE_STRIPE_API_BASE_URL', '').rstrip('/')
@@ -993,6 +976,7 @@ def prepare_local_stack(workspace:str|Path, *, state_dir:str|Path=None, product_
     for p in products:
         _product_env_files(env_dir, p, creds, domain, llm_mode)
         shutil.copyfile(p['manifest_path'], mf_dir / f"{p['id']}.yaml")
+    (mf_dir / '_service_specs.json').write_text(json.dumps({p['id']: product_service_specs(p['raw']) for p in products}, indent=2) + '\n')
 
     (bs_dir / 'init-db.sql').write_text(render_init_db_sql(products, creds))
     (bs_dir / 'llm_mock.py').write_text(_LLM_MOCK_SCRIPT)

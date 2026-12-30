@@ -344,7 +344,8 @@ def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
     assert 'respond /metrics 404' in (sdir / 'Caddyfile').read_text()
     alloy_txt = (sdir / 'config.alloy').read_text()
     assert 'prometheus.scrape "products"' in alloy_txt and '"__address__" = "core:8000"' in alloy_txt and 'sys.env("EASE_METRICS_TOKEN")' in alloy_txt
-    assert "'contact:submit'" in (sdir / 'bootstrap' / 'bootstrap_core.py').read_text()
+    assert "'_service_specs.json'" in (sdir / 'bootstrap' / 'bootstrap_core.py').read_text()
+    assert 'steuer' in json.loads((sdir / 'manifests' / '_service_specs.json').read_text())
     assert "'enabled', 'running'" in (sdir / 'bootstrap' / 'bootstrap_core.py').read_text()
     assert core_env['EASE_STRIPE_TAX_RATE_ID'] == 'txr_local_de_vat_19' and core_env['EASE_BILLING_OWNER_ONLY'] == '0'
     assert cw_env['EASE_STRIPE_API_BASE_URL'] == 'http://stripe-mock:8091' and cw_env['EASE_STRIPE_SECRET_KEY'].startswith('sk_test_local_')
@@ -1413,3 +1414,117 @@ def test_deploy_dumps_redacted_container_logs_on_up_failure(monkeypatch, capsys)
     with pytest.raises(RuntimeError, match='unhealthy'):
         deploy('steuer', digest, env='dev', worker_services=['steuer-encrypted-documents'], remote=True, app_host='1.2.3.4', ssh_runner=_fake_ssh)
     assert any('docker compose logs --no-color --tail=50 steuer steuer-encrypted-documents' in c for c in ssh_calls)
+
+
+@pytest.mark.asyncio
+async def test_sync_core_specs_and_remote_idempotency(tmp_path):
+    import hashlib, subprocess, sys
+    from solvehetzner.ops import _REMOTE_SYNC_CORE_HOST_PY, product_service_specs, sync_core
+    from solvehetzner.cli import run_cli
+
+    st_y = """version: 3
+id: steuer
+name: EASE Steuer
+hostname: steuer.ease-ai.de
+lifecycle: {access: maintenance, runtime: stopped, purchasable: false}
+availability: {required: [web, encrypted-documents], ttl_seconds: 90}
+web: {command: [steuer-cloud, serve], port: 8000, health_path: /health/ready}
+workers:
+  - id: encrypted-documents
+    command: [steuer-cloud, worker]
+    secret_names: [EASE_WORKER_SERVICE_TOKEN, EASE_PRIVACY_SERVICE_TOKEN]
+"""
+    docs_y = """version: 3
+id: docs
+name: EASE Docs
+hostname: docs.ease-ai.de
+api: {base_path: /api/v2}
+web: {command: [python, -m, cli], port: 8080, health_path: /ready, environment_file_suffix: web}
+workers:
+  - id: processing
+    command: [python, -m, worker]
+    environment_file_suffix: worker
+"""
+    ws = tmp_path / 'ws'
+    for name, body in (('steuer', st_y), ('docs', docs_y)):
+        p = ws / name / 'ease' / 'product.yaml'
+        p.parent.mkdir(parents=True)
+        p.write_text(body)
+
+    assert 'contact:submit' in product_service_specs({'id': 'website'})[0]['scopes']
+    ds = {s['service_suffix']: s for s in product_service_specs(yaml.safe_load(docs_y))}
+    assert {'api:access', 'api:usage'} <= set(ds['docs-web']['scopes']) and {'api:usage', 'api:jobs'} <= set(ds['docs-processing']['scopes'])
+    assert ds['docs-processing']['env_files'] == ['docs-worker.env']
+    with pytest.raises(RuntimeError, match='confirm=True'): sync_core(ws, env='prod', product='steuer', apply=True)
+    with pytest.raises(ValueError, match='Unknown product'): sync_core(ws, env='dev', product='missing')
+
+    stack_dir, web_tok, wrk_tok, priv_tok = tmp_path / 'srv', 'w' * 48, 'k' * 48, 'p' * 48
+    sec = stack_dir / 'secrets' / 'dev'
+    sec.mkdir(parents=True)
+    (sec / 'steuer.env').write_text(f'EASE_SERVICE_TOKEN={web_tok}\nOIDC_CLIENT_ID=oidc-st\n')
+    (sec / 'steuer-worker-encrypted-documents.env').write_text(f'EASE_WORKER_SERVICE_TOKEN={wrk_tok}\nEASE_PRIVACY_SERVICE_TOKEN={wrk_tok}\n')
+
+    state_file = tmp_path / 'core_state.json'
+    st_prod = dict(ready=True, deployed_candidate_id='ghcr.io/x/steuer@sha256:abc', manifest=dict(id='steuer', availability=dict(required=['web'])))
+    st_svc = dict(id='dev-steuer-encrypted-documents', product_id='steuer', token_hash=hashlib.sha256(wrk_tok.encode()).hexdigest(),
+        oidc_client_id='404498614174351364', scopes=['jobs', 'email:external', 'health:report:encrypted-documents', 'service:call'], active=True)
+    state_file.write_text(json.dumps(dict(products=dict(steuer=st_prod), services=dict(steuer=[st_svc]))))
+
+    fake_pkg = tmp_path / 'fake_core'
+    for pkg in ('ease_core', 'ease_sdk'):
+        (fake_pkg / pkg).mkdir(parents=True)
+        (fake_pkg / pkg / '__init__.py').write_text('')
+    (fake_pkg / 'ease_core' / 'registry.py').write_text('')
+    (fake_pkg / 'ease_sdk' / 'manifest.py').write_text(
+        'class ProductManifest:\n    def __init__(self, d): self.id, self.values = d["id"], d\n    @classmethod\n    def from_dict(cls, d): return cls(d)\n')
+    (fake_pkg / 'ease_core' / 'store.py').write_text(f'''import hashlib, json, pathlib
+STATE = pathlib.Path({str(state_file)!r})
+class Denied(Exception): pass
+def digest(t): return hashlib.sha256(t.encode()).hexdigest()
+class _Tx:
+    def __init__(self, st): self.st = st
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): pass
+    async def fetch(self, sql, pid): return self.st['services'].get(pid, [])
+class Store:
+    def __init__(self, url): self.st = json.loads(STATE.read_text())
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): STATE.write_text(json.dumps(self.st))
+    def transaction(self): return _Tx(self.st)
+    async def product(self, pid):
+        if pid not in self.st['products']: raise Denied('unknown_product')
+        return self.st['products'][pid]
+    async def register_product(self, m):
+        prev = self.st['products'].get(m.id) or {{}}
+        self.st['products'][m.id] = dict(ready=False, deployed_candidate_id=prev.get('deployed_candidate_id', ''), manifest=m.values)
+    async def set_ready(self, pid, r): self.st['products'][pid]['ready'] = bool(r)
+    async def register_service(self, sid, pid, tok, cid, scopes):
+        lst = [r for r in self.st['services'].get(pid, []) if r['id'] != sid]
+        lst.append(dict(id=sid, product_id=pid, token_hash=digest(tok), oidc_client_id=cid, scopes=list(scopes), active=True))
+        self.st['services'][pid] = lst
+''')
+    env_sub = dict(os.environ, PYTHONPATH=str(fake_pkg), EASE_DATABASE_URL='postgres://fake')
+    def _runner(argv, input_text, timeout):
+        wrapped = _REMOTE_SYNC_CORE_HOST_PY.replace("['docker', 'compose', '-f', compose_f, 'exec', '-T', 'core', '/app/.venv/bin/python', '-c', cfg['inner_py']]",
+            f"[{sys.executable!r}, '-c', cfg['inner_py']]")
+        p = subprocess.run([sys.executable, '-c', wrapped], input=input_text, text=True, capture_output=True, env=env_sub, check=False)
+        return dict(returncode=p.returncode, stdout=p.stdout, stderr=p.stderr)
+
+    dry = sync_core(ws, env='dev', product='steuer', stack_dir=str(stack_dir), app_host='1.2.3.4', runner=_runner)
+    st_dry = dry['products']['steuer']
+    wrk = next(s for s in st_dry['services'] if s['id'] == 'dev-steuer-encrypted-documents')
+    assert dry['drifted'] and not dry['apply'] and st_dry['manifest_drifted'] and st_dry['ready']
+    assert wrk['added_scopes'] == ['privacy:execute', 'privacy:journal'] and 'service:call' in wrk['scopes'] and wrk['oidc_client_id'] == '404498614174351364'
+    assert wrk_tok not in json.dumps(dry) and web_tok not in json.dumps(dry)
+
+    applied = sync_core(ws, env='dev', product='steuer', stack_dir=str(stack_dir), apply=True, app_host='1.2.3.4', runner=_runner)
+    st_after = json.loads(state_file.read_text())['products']['steuer']
+    assert applied['ok'] and st_after['ready'] and st_after['deployed_candidate_id'] == 'ghcr.io/x/steuer@sha256:abc'
+    assert sync_core(ws, env='dev', product='steuer', stack_dir=str(stack_dir), app_host='1.2.3.4', runner=_runner)['drifted'] is False
+
+    (sec / 'steuer-worker-encrypted-documents.env').write_text(f'EASE_WORKER_SERVICE_TOKEN={wrk_tok}\nEASE_PRIVACY_SERVICE_TOKEN={priv_tok}\n')
+    split = sync_core(ws, env='dev', product='steuer', stack_dir=str(stack_dir), apply=True, app_host='1.2.3.4', runner=_runner)
+    assert any(s['id'] == 'dev-steuer-encrypted-documents-privacy' and s['applied'] for s in split['products']['steuer']['services'])
+    cli_res = json.loads(await run_cli('ops', subop='sync-core', workspace=str(ws), env='dev', product='steuer', stack_dir=str(stack_dir), app_host='1.2.3.4', runner=_runner, as_json=True))
+    assert cli_res['drifted'] is False and cli_res['ok'] is True
+
