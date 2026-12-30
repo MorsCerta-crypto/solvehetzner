@@ -643,7 +643,12 @@ def _load_or_create_creds(path:Path, products:list[dict])->dict:
     _ensure('mail_webhook_secret', lambda: secrets.token_hex(32))
     _ensure('steuer_master_key', lambda: base64.urlsafe_b64encode(os.urandom(32)).decode('ascii'))
     _ensure('widget_encryption_key', lambda: base64.urlsafe_b64encode(os.urandom(32)).decode('ascii'))
+    def _ed25519_pem_env()->str:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+        return Ed25519PrivateKey.generate().private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode('ascii').strip().replace('\n', '\\n')
     _ensure('ingest_secret', lambda: secrets.token_hex(24))
+    _ensure('building_bundle_signing_key_pem', _ed25519_pem_env)
     _ensure('metrics_token', lambda: secrets.token_hex(24))
     _ensure('mailpit_password', lambda: secrets.token_hex(12))
     _ensure('greenmail_password', lambda: secrets.token_hex(12))
@@ -724,7 +729,8 @@ def _product_extra_env(pid:str, creds:dict, role_pws:dict, *, db_host:str='postg
         'webagent': dict(WEBSITE_AGENT_APP_SECRET=creds['app_session_secret'],
             WEBSITE_AGENT_WIDGET_ENCRYPTION_KEY=creds['widget_encryption_key'], EASE_RECONCILE_SERVICE_TOKEN=toks['webagent-reconcile']),
         'planner': dict(PLANNING_API_KEY='local-mock-token') if is_local else {},
-        'visual-editing': dict(EASE_EMAIL_TOKEN=toks['visual-editing-email']), 'immowert': dict(IMMOWERT_INGEST_SECRET=creds['ingest_secret'])}
+        'visual-editing': dict(EASE_EMAIL_TOKEN=toks['visual-editing-email']), 'immowert': dict(IMMOWERT_INGEST_SECRET=creds['ingest_secret']),
+        'building-cloud': dict(BUILDING_CLOUD_BUNDLE_SIGNING_KEY_PEM=creds['building_bundle_signing_key_pem'])}
     return by_pid.get(pid, {})
 
 # %% #f907edd4
