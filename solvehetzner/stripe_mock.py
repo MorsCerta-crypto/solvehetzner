@@ -725,7 +725,10 @@ def _handle_post(state:StripeMockState, path:str, body:dict)->tuple[int, dict]:
     if path == '/v1/billing_portal/sessions': return 200, state.create_portal_session(body)
     if path == '/v1/billing_portal/configurations': return 200, state.create_portal_configuration(body)
     if path == '/v1/webhook_endpoints': return 200, state.create_webhook_endpoint(body)
-    if path == '/v1/invoices/create_preview': return 200, state.preview_invoice(body)
+    if path == '/v1/invoices/create_preview':
+        if body.get('currency') and body.get('subscription'):
+            return 400, _err('parameter_invalid_empty', 'You may only specify one of these parameters: currency, subscription.')
+        return 200, state.preview_invoice(body)
     if path.startswith('/v1/subscriptions/'):
         s = state.update_subscription(path.removeprefix('/v1/subscriptions/'), body)
         return (200, s) if s else (404, _err('resource_missing'))
