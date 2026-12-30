@@ -339,6 +339,7 @@ def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
     cw_env = dict(ln.split('=', 1) for ln in (sdir / 'env' / 'core-worker.env').read_text().splitlines() if '=' in ln)
     assert core_env['EASE_PADDLE_ENVIRONMENT'] == 'sandbox' and core_env['EASE_PADDLE_API_BASE_URL'] == 'http://paddle-mock:8091'
     assert core_env['EASE_EMAIL_REPLY_TO'] == 'support@ease-ai.de' and cw_env['EASE_EMAIL_REPLY_TO'] == 'support@ease-ai.de'
+    assert core_env['EASE_CATALOGUE_URL'] == 'https://local.ease-ai.de' and cw_env['EASE_CATALOGUE_URL'] == 'https://local.ease-ai.de'
     assert core_env['EASE_METRICS_TOKEN'] and cw_env['EASE_METRICS_TOKEN'] == core_env['EASE_METRICS_TOKEN']
     assert 'respond /metrics 404' in (sdir / 'Caddyfile').read_text()
     alloy_txt = (sdir / 'config.alloy').read_text()
@@ -481,6 +482,7 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert set(out['products']) == {'core', 'steuer'}
     core_env = (app_d / 'secrets' / 'dev' / 'core.env').read_text()
     assert 'EASE_OWNER_ISSUER=https://auth.dev.ease-ai.de' in core_env and 'EASE_OWNER_SUBJECT=test-owner-subject' in core_env and 'EASE_SURFACE=core' in core_env
+    assert 'EASE_CATALOGUE_URL=https://dev.ease-ai.de' in core_env
     assert 'EASE_SITES_CNAME=sites.dev.ease-ai.de' in core_env and 'EASE_SITES_IP=2.31.213.161' in core_env
     prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
     core_env2 = (app_d / 'secrets' / 'dev' / 'core.env').read_text()
@@ -512,6 +514,7 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     prod_st = (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'steuer.env').read_text()
     prod_cw = (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'core-worker.env').read_text()
     assert 'EASE_EMAIL_PROVIDER=lettermint' in prod_st and 'EASE_EMAIL_SENDER=noreply@mail.ease-ai.de' in prod_st
+    assert 'EASE_CATALOGUE_URL=https://ease-ai.de' in prod_st and 'EASE_CATALOGUE_URL=https://ease-ai.de' in prod_cw
     assert 'EASE_EMAIL_EXTERNAL_SENDER=noreply@notify.ease-ai.de' in prod_st and 'EASE_EMAIL_INBOUND_DOMAIN=reply.ease-ai.de' in prod_st
     assert 'EASE_EMAIL_INGRESS_SECRET=' in prod_cw
     assert not (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'mailpit.env').exists() and prod_out['env'] == 'prod'

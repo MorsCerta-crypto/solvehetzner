@@ -816,7 +816,8 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
     bucket, ak, sk = f'ease-{env}-{pid}', s3_access_key or creds['s3_access_key'], s3_secret_key or creds['s3_secret_key']
     pub_keys = json.dumps({'current': _ed25519_public_hex(creds['access_signing_key'])}, separators=(',', ':'))
     common = dict(EASE_ENVIRONMENT=env, APP_BASE_URL=app_url, EASE_PUBLIC_BASE_URL=app_url, EASE_CORE_URL=core_url,
-        EASE_ACCOUNT_URL=f'{core_url}/account', OIDC_ISSUER=auth_url, EASE_OIDC_ISSUER=auth_url, EASE_ACCESS_PUBLIC_KEYS=pub_keys,
+        EASE_ACCOUNT_URL=f'{core_url}/account', EASE_CATALOGUE_URL=f'https://{_env_host(domain, env)}',
+        OIDC_ISSUER=auth_url, EASE_OIDC_ISSUER=auth_url, EASE_ACCESS_PUBLIC_KEYS=pub_keys,
         S3_ENDPOINT_URL=ep, EASE_S3_ENDPOINT=ep, S3_BUCKET=bucket, EASE_S3_BUCKET=bucket, EASE_STORAGE_BUCKET=bucket, S3_REGION='fsn1',
         AWS_DEFAULT_REGION='fsn1', AWS_ACCESS_KEY_ID=ak, AWS_SECRET_ACCESS_KEY=sk, EASE_CLAMAV_URL='tcp://clamav:3310', CLAMAV_HOST='clamav',
         CLAMAV_PORT='3310', EASE_SESSION_ENCRYPTION_KEY=creds['session_key'], EASE_METRICS_TOKEN=creds['metrics_token'], PORT=str(p['port']))
