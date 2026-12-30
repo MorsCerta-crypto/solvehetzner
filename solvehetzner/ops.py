@@ -1358,7 +1358,7 @@ def product_service_specs(
     pid, has_api = manifest.get('id'), bool(manifest.get('api'))
     if not pid or pid == 'core': return []
     web_suf = (manifest.get('web') or {}).get('environment_file_suffix')
-    web_files = [f'{pid}.env'] + ([f'{pid}-{web_suf}.env'] if web_suf else [])
+    web_files = ([f'{pid}-{web_suf}.env'] if web_suf else []) + [f'{pid}.env']
     web_scopes = ['identity', 'access', 'usage', 'email'] + (['api:access', 'api:usage'] if has_api else []) + (['contact:submit'] if pid == 'website' else [])
     specs = [dict(service_suffix=f'{pid}-web', token_key=pid, env_files=web_files,
         token_vars=('WEBSITE_SERVICE_TOKEN', 'EASE_SERVICE_TOKEN') if pid == 'website' else ('EASE_SERVICE_TOKEN',), scopes=web_scopes)]

@@ -1454,7 +1454,7 @@ workers:
     assert 'contact:submit' in product_service_specs({'id': 'website'})[0]['scopes']
     ds = {s['service_suffix']: s for s in product_service_specs(yaml.safe_load(docs_y))}
     assert {'api:access', 'api:usage'} <= set(ds['docs-web']['scopes']) and {'api:usage', 'api:jobs'} <= set(ds['docs-processing']['scopes'])
-    assert ds['docs-processing']['env_files'] == ['docs-worker.env']
+    assert ds['docs-web']['env_files'] == ['docs-web.env', 'docs.env'] and ds['docs-processing']['env_files'] == ['docs-worker.env']
     with pytest.raises(RuntimeError, match='confirm=True'): sync_core(ws, env='prod', product='steuer', apply=True)
     with pytest.raises(ValueError, match='Unknown product'): sync_core(ws, env='dev', product='missing')
 
