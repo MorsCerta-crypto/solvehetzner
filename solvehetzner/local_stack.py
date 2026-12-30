@@ -564,16 +564,17 @@ async def seed_billing_catalog(store, registered):
         with urlopen(req, timeout=10) as r: r.read()
 
 async def seed_core(cfg, creds):
-    issuer = cfg['auth_url']
+    issuer, active_pids = cfg['auth_url'], set(cfg.get('products') or {})
     async with Store(os.environ['EASE_DATABASE_URL']) as store:
         registered = set()
         for mf in sorted(MANIFEST_DIR.glob('*.yaml')):
             try:
                 raw = yaml.safe_load(mf.read_text()) or {}
-                if raw.get('id') not in ('core', 'website'):
+                pid = raw.get('id')
+                if pid not in ('core', 'website'):
                     lc = raw.setdefault('lifecycle', {})
                     lc['purchasable'], lc['access'], lc['runtime'] = True, 'enabled', 'running'
-                    raw.pop('availability', None)
+                if pid != 'core' and pid not in active_pids: raw.pop('availability', None)
                 m = ProductManifest.from_dict(raw)
             except Exception as e:
                 print(f'Skipping incompatible manifest {mf.name}: {e}', flush=True)
@@ -587,9 +588,11 @@ async def seed_core(cfg, creds):
             sub = info.get('user_id') or f'local-{role}'
             user = await store.identity(issuer, sub, info['email'])
             orgs = await store.organisations(user['id'])
-            if orgs: info['organisation_id'] = str(orgs[0]['id'])
-            if role in ('owner', 'foreign_owner') and orgs:
-                org_id = orgs[0]['id']
+            org = next((o for o in orgs if o.get('personal')), orgs[0]) if orgs else None
+            if org: info['organisation_id'] = str(org['id'])
+            if role in ('owner', 'foreign_owner') and org:
+                org_id, now = org['id'], utcnow()
+                end = now + timedelta(days=30)
                 for pid in cfg.get('products', {}):
                     if pid == 'core' or pid not in registered: continue
                     prod = await store.product(pid)
@@ -597,16 +600,18 @@ async def seed_core(cfg, creds):
                     plan = next((pl for pl in plans if pl.get('modules')), plans[0] if plans else None)
                     async with store.transaction() as conn:
                         if plan:
-                            price_id = f"price_local_{pid}_{plan['id']}"
-                            await conn.execute('INSERT INTO core_prices(price_id,product_id,plan_id,interval,limits,modules) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(price_id) DO UPDATE SET limits=EXCLUDED.limits, modules=EXCLUDED.modules',
-                                price_id, pid, plan['id'], 'monthly', plan.get('limits') or {}, plan.get('modules') or [])
-                            booking = await conn.fetchrow('SELECT id FROM core_bookings WHERE organisation_id=$1 AND product_id=$2 ORDER BY created_at LIMIT 1', org_id, pid)
-                            bid = booking['id'] if booking else uuid4()
-                            if not booking:
-                                await conn.execute('INSERT INTO core_bookings(id,organisation_id,user_id,product_id,price_id,customer_id,state) VALUES($1,$2,$3,$4,$5,$6,$7)',
-                                    bid, org_id, user['id'], pid, price_id, f'cus_local_{role}_{pid}', 'complete')
-                            await conn.execute('INSERT INTO core_subscriptions(subscription_id,booking_id,organisation_id,product_id,customer_id,price_id,status,period_end,past_due_since,occurred_at,limits,modules) SELECT $1,$2,$3,$4,$5,$6,$7,$8,NULL,now(),limits,modules FROM core_prices WHERE price_id=$9 ON CONFLICT(subscription_id) DO UPDATE SET period_end=EXCLUDED.period_end, limits=EXCLUDED.limits, modules=EXCLUDED.modules',
-                                f'sub_local_{role}_{pid}', bid, org_id, pid, f'cus_local_{role}_{pid}', price_id, 'active', utcnow() + timedelta(days=30), price_id)
+                            row = await conn.fetchrow("SELECT offer FROM core_billing_offers WHERE product_id=$1 AND plan_id=$2 AND interval='monthly' LIMIT 1", pid, plan['id'])
+                            offer = row['offer'] if row else dict(product_id=pid, plan_id=plan['id'], limits=plan.get('limits') or {}, modules=plan.get('modules') or [], credit_rates={}, monthly_units=0)
+                            contract = await conn.fetchrow("SELECT id FROM core_billing_contracts WHERE organisation_id=$1 AND status NOT IN ('canceled','abandoned') ORDER BY created_at DESC LIMIT 1", org_id)
+                            if contract:
+                                cid = contract['id']
+                                await conn.execute("UPDATE core_billing_contracts SET status='active', anchor=COALESCE(anchor,$2), period_end=$3, past_due_since=NULL, occurred_at=$2, paid_at=COALESCE(paid_at,$2) WHERE id=$1", cid, now, end)
+                            else:
+                                cid = uuid4()
+                                await conn.execute("INSERT INTO core_billing_contracts(id,organisation_id,customer_id,subscription_id,status,interval,currency,anchor,period_end,occurred_at,paid_at) VALUES($1,$2,$3,$4,'active','monthly','EUR',$5,$6,$5,$5)",
+                                    cid, org_id, f'cus_local_{org_id.hex}', f'sub_local_{cid.hex}', now, end)
+                            await conn.execute('INSERT INTO core_billing_entitlements(id,contract_id,product_id,source_key,starts_at,ends_at,offer) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(source_key) DO UPDATE SET contract_id=EXCLUDED.contract_id, starts_at=EXCLUDED.starts_at, ends_at=EXCLUDED.ends_at, offer=EXCLUDED.offer',
+                                uuid4(), cid, pid, f'local:{org_id}:{pid}', now, end, offer)
                         await store.claim_product(conn, org_id, user['id'], pid, 'owner', 'active')
 
 def main():
