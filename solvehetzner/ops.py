@@ -1311,7 +1311,10 @@ def _stack_files_for_role(workspace:str|Path, env:str, role:str, *, db_host:str=
     node:str='db-1', include_stopped:bool=None, image_overrides:dict=None)->tuple[str, dict]:
     if role == 'app':
         r = render_stack(workspace, env=env, include_stopped=include_stopped, image_overrides=image_overrides)
-        return REMOTE_APP_DIR, {COMPOSE_FILE: yaml.safe_dump(r['compose'], sort_keys=False), 'Caddyfile': r['caddyfile'], 'config.alloy': r['alloy']}
+        files = {COMPOSE_FILE: yaml.safe_dump(r['compose'], sort_keys=False), 'Caddyfile': r['caddyfile'], 'config.alloy': r['alloy']}
+        for name, sched in (r.get('schedules') or {}).items():
+            files[f'systemd/{name}.service'], files[f'systemd/{name}.timer'] = sched['service'], sched['timer']
+        return REMOTE_APP_DIR, files
     if role == 'obs':
         r = render_obs_stack(workspace, env=env, bind_ip=bind_ip)
         files = {COMPOSE_FILE: yaml.safe_dump(r['compose'], sort_keys=False), 'loki-config.yaml': r['loki_config'], 'uptime-checks.json': json.dumps(r['uptime_checks'], indent=2) + '\n',
@@ -1329,6 +1332,16 @@ _DB_PGDATA_GUARD_SH = r'''vol=$(ls -d /mnt/HC_Volume_* 2>/dev/null | head -n1 ||
 if [ -n "$vol" ] && ! grep -qE '^PG_DATA_DIR=' .env 2>/dev/null; then
   echo "Missing PG_DATA_DIR in $(pwd)/.env while Hetzner volume $vol exists (set PG_DATA_DIR=${vol}/pgdata)" >&2
   exit 1
+fi'''
+
+_SYNC_SYSTEMD_SH = r'''if [ -d systemd ] && command -v systemctl >/dev/null 2>&1; then
+  sudo cp systemd/*.service systemd/*.timer /etc/systemd/system/ 2>/dev/null || true
+  sudo systemctl daemon-reload
+  for t in systemd/*.timer; do
+    [ -e "$t" ] || continue
+    unit="$(basename "$t")"
+    if grep -q '^OnCalendar=.\+' "$t"; then sudo systemctl enable --now "$unit"; else sudo systemctl disable --now "$unit" 2>/dev/null || true; fi
+  done
 fi'''
 
 # %% #91ed2da0
@@ -1354,6 +1367,8 @@ def _apply_node_sync(senv:str, role:str, nd:str, tdir:str, expected:dict, drifte
     if role == 'db' and (COMPOSE_FILE in drifted or 'Dockerfile' in drifted):
         ssh_run(f'cd {shlex.quote(tdir)} && docker compose up -d --build', timeout=300, **ssh_kw)
     elif COMPOSE_FILE in drifted: ssh_run(f'cd {shlex.quote(tdir)} && {{\n{_SYNC_UP_SH}\n}}', timeout=300, **ssh_kw)
+    if role == 'app' and any(f.startswith('systemd/') for f in drifted):
+        ssh_run(f'cd {shlex.quote(tdir)} && {{\n{_SYNC_SYSTEMD_SH}\n}}', **ssh_kw)
 
 # %% #c34f97f9
 def sync_stack(
@@ -1371,7 +1386,7 @@ def sync_stack(
     image_overrides:dict=None, # Optional image overrides passed to `render_stack`
     runner=None, # Optional SSH runner hook for tests
 )->dict:
-    "Diff or sync rendered stack config (`compose.yaml`, `Caddyfile`, Alloy/obs files) to target nodes without touching `secrets/` or `.env`."
+    "Diff or sync rendered stack config (`compose.yaml`, `Caddyfile`, Alloy/obs files, systemd timers) to target nodes without touching `secrets/` or `.env`."
     from contextlib import nullcontext
     from solvehetzner.remote import ephemeral_ssh_access, resolve_host, ssh_run
     senv = normalize_env(env)

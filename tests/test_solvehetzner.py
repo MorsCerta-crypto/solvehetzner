@@ -998,6 +998,9 @@ def test_phase2_upgrade_hardening(tmp_path):
     assert ok_sync['results']['app-1']['applied'] and 'auth.dev.ease-ai.de' in (live_dir / 'Caddyfile').read_text() and (live_dir / 'Caddyfile').stat().st_ino == orig_ino
     assert 'steuer.dev.ease-ai.de' in (live_dir / 'Caddyfile').read_text()
     assert any('--profile all up -d --no-deps $running' in c and t == 300 for c, t in sync_cmds)
+    assert (live_dir / 'systemd' / 'ease-docker-prune.timer').is_file() and (live_dir / 'systemd' / 'ease-docker-prune.service').is_file()
+    assert any('systemctl daemon-reload' in c and 'systemctl enable --now' in c for c, _ in sync_cmds)
+    assert not sync_stack(ws, env='dev', stack_dir=str(live_dir), app_host='1.2.3.4', runner=_sync_ssh)['drifted']
     assert 'steuer' not in render_stack(ws, env='prod')['products']
     (ws / 'ease-ai-website' / 'ease').mkdir(parents=True)
     (ws / 'ease-ai-website' / 'ease' / 'product.yaml').write_text('id: website\nhostname: ease-ai.de\nweb:\n  port: 8000\n')
