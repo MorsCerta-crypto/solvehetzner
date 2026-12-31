@@ -10,7 +10,7 @@ __all__ = ['ZITADEL_PAIR_REVISION', 'STACK_IMAGES', 'ENV_PROFILES', 'env_profile
            'render_sops_config', 'publish_wheel', 'normalize_pkg']
 
 # %% #8d8b429d
-import base64, difflib, getpass, hashlib, io, json, os, re, shlex, struct, subprocess, sys, time
+import base64, difflib, getpass, hashlib, io, json, os, re, shlex, shutil, struct, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 from importlib.resources import files as pkg_files
 from pathlib import Path
@@ -618,6 +618,29 @@ WantedBy=timers.target
 """
     return dict(paused=paused, service=svc, timer=tmr)
 
+def _render_docker_prune_schedule(until:str='168h')->dict:
+    svc = f"""[Unit]
+Description=EASE weekly Docker image and build cache prune
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker image prune -a -f --filter until={until}
+ExecStart=/usr/bin/docker builder prune -f --filter until={until}
+"""
+    tmr = """[Unit]
+Description=Run EASE weekly Docker prune
+
+[Timer]
+OnCalendar=Sun *-*-* 04:45:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+    return dict(paused=False, service=svc, timer=tmr)
+
 # %% #4c6132cb
 def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/morscerta-crypto', domain:str='ease-ai.de',
     pypi_host:str='pypi.ease-ai.de', product_ids:set[str]=None, include_stopped:bool=None, wheelhouse_url:str=None, admin_mtls:bool=None,
@@ -651,7 +674,8 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
     caddyfile = _render_caddyfile(env, auth_host, pypi_host, routes, has_custom_domains, domain,
         admin_mtls=use_mtls, obs_ip=obs_ip, bind_apex_to_dev=bind_apex_to_dev)
     compose = dict(services=services, networks={'ease-internal': dict(driver='bridge')}, volumes=volumes)
-    schedules = {'legal-graph-batch': _render_legal_graph_schedule(all(p['stopped'] for p in lg_prods))} if has_lg else {}
+    schedules = {'ease-docker-prune': _render_docker_prune_schedule()}
+    if has_lg: schedules['legal-graph-batch'] = _render_legal_graph_schedule(all(p['stopped'] for p in lg_prods))
     return dict(env=env, products=rendered, compose=compose, caddyfile=caddyfile, alloy=render_alloy_config(products=products),
         pypi_proxy=pkg_files('solvehetzner').joinpath('pypi_proxy.py').read_text(), schedules=schedules)
 
@@ -673,6 +697,8 @@ def _render_grafana_provisioning()->dict:
     pol = dict(apiVersion=1, policies=[dict(orgId=1, receiver='ease-ntfy', group_by=['alertname', 'product', 'env'],
         group_wait='30s', group_interval='5m', repeat_interval='4h')])
     rules = [
+        _grafana_alert_rule('host-disk-warn', 'Host disk usage > 75%', ds_uid='victoriametrics', threshold=75, severity='warning',
+            expr='100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})'),
         _grafana_alert_rule('host-disk-high', 'Host disk usage > 80%', ds_uid='victoriametrics', threshold=80,
             expr='100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})'),
         _grafana_alert_rule('host-memory-high', 'Host memory usage > 85%', ds_uid='victoriametrics', threshold=85,
@@ -867,6 +893,34 @@ def _dump_deploy_logs(services:list[str], *, env:str='dev', remote:bool=False, n
         if raw: print(f'--- docker compose logs ({node}: {", ".join(services)}) ---\n{redact(str(raw))}', file=sys.stderr, flush=True)
     except Exception: pass
 
+# %% #7d15e139
+def _free_root_gib(*, env:str='dev', remote:bool=False, node:str='app-1', app_host:str=None, open_ssh:bool=False, ops_token:str=None, ssh_runner=None)->float|None:
+    if not remote: return shutil.disk_usage('/').free / (1024 ** 3)
+    from solvehetzner.remote import ssh_run
+    res = ssh_run('df -Pk /', env=env, node=node, app_host=app_host, open_ssh=open_ssh, ops_token=ops_token, check=False, runner=ssh_runner)
+    lines = (res.get('stdout') or '').splitlines() if res.get('returncode') == 0 else []
+    parts = lines[1].split() if len(lines) >= 2 else []
+    return int(parts[3]) / (1024 * 1024) if len(parts) >= 4 and parts[3].isdigit() else None
+
+def _prune_docker_images(nodes:list[str], until:str, **rem_kw):
+    cmd = ['docker', 'image', 'prune', '-a', '-f', '--filter', f'until={until}']
+    for nd in nodes:
+        try:
+            if rem_kw.get('remote'):
+                from solvehetzner.remote import ssh_run
+                ssh_run(shlex.join(cmd), node=nd, check=False, **{k: v for k, v in rem_kw.items() if k != 'remote' and k != 'ssh_runner'}, runner=rem_kw.get('ssh_runner'))
+            else: subprocess.run(cmd, capture_output=True, text=True, check=False)
+        except Exception: pass
+
+def _ensure_deploy_disk_space(nodes:list[str], min_free_gb:float, **rem_kw):
+    for nd in nodes:
+        free = _free_root_gib(node=nd, **rem_kw)
+        if free is None or free >= min_free_gb: continue
+        _prune_docker_images([nd], '24h', **rem_kw)
+        free = _free_root_gib(node=nd, **rem_kw)
+        if free is not None and free < min_free_gb:
+            raise RuntimeError(f'Insufficient disk space on {nd} (/): {free:.1f} GiB free < {min_free_gb:.1f} GiB required after docker image prune.')
+
 # %% #45104893
 def _resolve_product_meta(product:str, workspace:str|Path=None)->dict:
     if not workspace: return {}
@@ -928,7 +982,7 @@ def deploy(product:str, digest:str, *, previous_digest:str=None, env:str='dev', 
     db_url:str=None, backup_key:str|bytes=None, allow_no_backup:bool=False, health_retries:int=3, health_backoff:float=0.5,
     sleep_fn=time.sleep, worker_health_fn=None, remote:bool=False, node:str|list[str]=None, app_host:str=None,
     open_ssh:bool=False, ops_token:str=None, deploy_dir:str=REMOTE_APP_DIR, rollback_compatible:bool=None, destructive:bool=None,
-    runner=None, ssh_runner=None, http_client=None, dry_run:bool=False)->dict:
+    runner=None, ssh_runner=None, http_client=None, min_free_gb:float=5.0, prune_until:str='168h', dry_run:bool=False)->dict:
     "Deploy a digest-pinned image (web + workers) serially across app nodes with pre-migration backup, health retries, rollback, rsc activation, and history."
     if not _DIGEST_RE.search(digest): raise ValueError(f'Image must be @sha256-digest pinned: {digest}')
     if previous_digest and not _DIGEST_RE.search(previous_digest): raise ValueError(f'previous_digest must be @sha256-pinned: {previous_digest}')
@@ -936,8 +990,7 @@ def deploy(product:str, digest:str, *, previous_digest:str=None, env:str='dev', 
     rb_compat = bool(meta.get('rollback_compatible', True) if rollback_compatible is None else rollback_compatible)
     is_destr = bool(meta.get('destructive', False) if destructive is None else destructive)
     workers = list(worker_services) if worker_services is not None else list(meta.get('worker_services') or [])
-    mig_cmd = list(migration_cmd) if migration_cmd is not None else (list(meta.get('migration_command') or []) if workspace else None)
-    mig_cmd = mig_cmd or None
+    mig_cmd = (list(migration_cmd) if migration_cmd is not None else (list(meta.get('migration_command') or []) if workspace else None)) or None
     if not health_url and workspace and meta.get('hostname'): health_url = f"https://{_env_host(meta['hostname'], env)}{meta.get('health_path', '/health/ready')}"
     img_var, services, steps, rolled_back, updated_nodes = _image_env_var(product), [product, *workers], [], False, []
     tgt_nodes = target_nodes(env, node, role='app') if remote else ['local']
@@ -961,6 +1014,7 @@ def deploy(product:str, digest:str, *, previous_digest:str=None, env:str='dev', 
     eff_meta = {**meta, 'rollback_compatible': rb_compat, 'destructive': is_destr}
     bkp_key = _run_pre_deploy_backup(product, eff_meta, env=env, db_name=db_name, db_url=db_url,
         backup_bucket=backup_bucket, backup_key=backup_key, backup_fn=backup_fn, allow_no_backup=allow_no_backup, dry_run=dry_run) if mig_cmd else None
+    if not dry_run and runner is None and min_free_gb > 0: _ensure_deploy_disk_space(tgt_nodes, min_free_gb, **rem_kw)
     _run_on(tgt_nodes[0], ['docker', 'pull', digest])
     if mig_cmd: _run_on(tgt_nodes[0], ['docker', 'run', '--rm', '--env-file', f'./secrets/{env}/{product}-migrate.env', digest] + mig_cmd)
     hc = (http_client or httpx.Client(timeout=10.0)) if (health_url or rsc_url or worker_health_fn) and not dry_run else None
@@ -982,6 +1036,7 @@ def deploy(product:str, digest:str, *, previous_digest:str=None, env:str='dev', 
         raise
     finally:
         if hc is not None and http_client is None: hc.close()
+    if not dry_run and runner is None and prune_until: _prune_docker_images(tgt_nodes, prune_until, **rem_kw)
     _record('ok', bkp_key)
     return dict(product=product, env=env, digest=digest, previous_digest=previous_digest, services=services, nodes=tgt_nodes,
         migration_applied=bool(mig_cmd), rollback_compatible=rb_compat, destructive=is_destr,

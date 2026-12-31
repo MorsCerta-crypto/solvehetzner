@@ -1091,6 +1091,11 @@ if [ -n "${SOPS_AGE_KEY_FILE:-}" ] && command -v sops >/dev/null 2>&1; then
     chmod 600 "${f%.enc.env}.env"
   done
 fi
+if [ -d systemd ] && command -v systemctl >/dev/null 2>&1; then
+  sudo cp systemd/*.service systemd/*.timer /etc/systemd/system/ 2>/dev/null || true
+  sudo systemctl daemon-reload
+  for t in systemd/*.timer; do [ -e "$t" ] && sudo systemctl enable --now "$(basename "$t")"; done
+fi
 docker compose up -d --wait caddy pypi-proxy
 if [ "${2:-}" = "--with-zitadel" ]; then docker compose up -d --wait zitadel zitadel-login; fi
 """

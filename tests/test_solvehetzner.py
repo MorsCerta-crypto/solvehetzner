@@ -614,7 +614,7 @@ def test_obs_stack_alloy_and_backup_heartbeat(tmp_path):
     from solvehetzner.observability import METRIC_PRESETS
     assert {'product_requests', 'usage_events', 'product_latency_p95'} <= set(METRIC_PRESETS)
     rules = yaml.safe_load(obs['grafana']['alerting/rules.yaml'])['groups'][0]['rules']
-    assert {r['uid'] for r in rules} == {'host-disk-high', 'host-memory-high', 'http-5xx-rate-high', 'container-restarts',
+    assert {r['uid'] for r in rules} == {'host-disk-warn', 'host-disk-high', 'host-memory-high', 'http-5xx-rate-high', 'container-restarts',
         'log-error-spike', 'llm-budget-70', 'llm-budget-85', 'llm-rate-limit-spike'}
     assert any(c['type'] == 'http' and c['url'] == 'https://legal.ease-ai.de/health/ready' for c in obs['uptime_checks'])
     assert any(c['type'] == 'push' and 'backup-worm' in c['name'] for c in obs['uptime_checks'])
@@ -1536,4 +1536,48 @@ class Store:
     assert any(s['id'] == 'dev-steuer-encrypted-documents-privacy' and s['applied'] for s in split['products']['steuer']['services'])
     cli_res = json.loads(await run_cli('ops', subop='sync-core', workspace=str(ws), env='dev', product='steuer', stack_dir=str(stack_dir), app_host='1.2.3.4', runner=_runner, as_json=True))
     assert cli_res['drifted'] is False and cli_res['ok'] is True
+
+
+def test_deploy_disk_guard_prune_and_systemd_schedule(tmp_path, monkeypatch):
+    import shutil, subprocess
+    from collections import namedtuple
+    from solvehetzner.ops import deploy, render_stack
+    from solvehetzner.local_stack import prepare_remote_bootstrap
+    digest = 'ghcr.io/morscerta-crypto/steuer@sha256:' + 'b' * 64
+    DU = namedtuple('usage', 'total used free')
+    gib = 1024 ** 3
+
+    seen, free_seq = [], [2 * gib, 8 * gib]
+    monkeypatch.setattr(shutil, 'disk_usage', lambda p: DU(75 * gib, 0, free_seq.pop(0) if free_seq else 8 * gib))
+    def _sub(cmd, **kw):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+    monkeypatch.setattr(subprocess, 'run', _sub)
+    deploy('steuer', digest, env='dev', env_file=tmp_path / '.env')
+    assert ['docker', 'image', 'prune', '-a', '-f', '--filter', 'until=24h'] in seen
+    assert seen[-1] == ['docker', 'image', 'prune', '-a', '-f', '--filter', 'until=168h']
+    assert seen.index(['docker', 'image', 'prune', '-a', '-f', '--filter', 'until=24h']) < seen.index(['docker', 'pull', digest])
+
+    seen.clear()
+    monkeypatch.setattr(shutil, 'disk_usage', lambda p: DU(75 * gib, 0, 1 * gib))
+    with pytest.raises(RuntimeError, match='Insufficient disk space'): deploy('steuer', digest, env='dev', env_file=tmp_path / '.env')
+    assert not any(c[:2] == ['docker', 'pull'] for c in seen)
+
+    ssh_cmds = []
+    def _low_ssh(argv, inp, to):
+        cmd = argv[-1]
+        ssh_cmds.append(cmd)
+        if cmd == 'df -Pk /': return dict(returncode=0, stdout='Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 78643200 77000000 1048576 99% /\n', stderr='')
+        return dict(returncode=0, stdout='', stderr='')
+    with pytest.raises(RuntimeError, match='Insufficient disk space'):
+        deploy('steuer', digest, env='dev', remote=True, app_host='1.2.3.4', ssh_runner=_low_ssh)
+    assert any('docker image prune -a -f --filter until=24h' in c for c in ssh_cmds) and not any('docker pull' in c for c in ssh_cmds)
+
+    ws = tmp_path / 'ws'
+    (ws / 'steuer' / 'ease').mkdir(parents=True)
+    (ws / 'steuer' / 'ease' / 'product.yaml').write_text(_STEUER_YAML)
+    assert 'until=168h' in render_stack(ws, env='dev')['schedules']['ease-docker-prune']['service']
+    out = prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
+    app_d = tmp_path / 'bundle' / 'app'
+    assert (app_d / 'systemd' / 'ease-docker-prune.timer').is_file() and 'systemctl enable --now' in (app_d / 'bootstrap-app.sh').read_text()
 
