@@ -734,28 +734,54 @@ async def test_remote_ephemeral_ssh_and_cli_forwarding(tmp_path):
     from solvehetzner.remote import cleanup_ephemeral_ssh_rules, ephemeral_ssh_access, find_product, ssh_run
 
     base_rule = dict(direction='in', protocol='tcp', port='443', source_ips=['0.0.0.0/0'], description='https')
-    state = dict(rules=[base_rule])
+    state = dict(rules=[base_rule], locks={}, next_id=200, clobber_once=None)
 
-    def _fw_get(req): return httpx.Response(200, json=dict(firewalls=[dict(id=77, name='ease-prod-app-fw', rules=list(state['rules']))]))
+    def _fw_get(req):
+        name = req.url.params.get('name')
+        if name == 'ease-prod-app-fw': return httpx.Response(200, json=dict(firewalls=[dict(id=77, name=name, rules=list(state['rules']))]))
+        return httpx.Response(200, json=dict(firewalls=[fw for fw in state['locks'].values() if fw['name'] == name]))
+    def _fw_by_id(req): return httpx.Response(200, json=dict(firewall=dict(id=77, name='ease-prod-app-fw', rules=list(state['rules']))))
+    def _fw_create(req):
+        body = json.loads(req.content)
+        if any(fw['name'] == body['name'] for fw in state['locks'].values()):
+            return httpx.Response(409, json=dict(error=dict(code='uniqueness_error', message='exists')))
+        fid = state['next_id']
+        state['next_id'] += 1
+        fw = dict(id=fid, name=body['name'], created='2026-12-31T15:00:00+00:00', rules=[])
+        state['locks'][fid] = fw
+        return httpx.Response(201, json=dict(firewall=fw))
+    def _fw_del(req):
+        fid = int(req.url.path.rsplit('/', 1)[-1])
+        return httpx.Response(204) if state['locks'].pop(fid, None) else httpx.Response(404, json=dict(error=dict(code='not_found')))
     def _fw_set(req):
-        state['rules'] = json.loads(req.content)['rules']
+        rules = json.loads(req.content)['rules']
+        if state['clobber_once']:
+            rules = [r for r in rules if r.get('description') != state['clobber_once']]
+            state['clobber_once'] = None
+        state['rules'] = rules
         return httpx.Response(201, json=dict(actions=[dict(id=1, status='success')]))
 
     with respx.mock(assert_all_called=False) as rs:
         rs.get(f"{ENDPOINTS['cloud']}/firewalls").mock(side_effect=_fw_get)
+        rs.get(f"{ENDPOINTS['cloud']}/firewalls/77").mock(side_effect=_fw_by_id)
+        rs.post(f"{ENDPOINTS['cloud']}/firewalls").mock(side_effect=_fw_create)
+        rs.delete(url__regex=rf"{ENDPOINTS['cloud']}/firewalls/\d+$").mock(side_effect=_fw_del)
         rs.post(f"{ENDPOINTS['cloud']}/firewalls/77/actions/set_rules").mock(side_effect=_fw_set)
+        state['locks'][99] = dict(id=99, name='ease-prod-app-fw-lock', created='2020-01-01T00:00:00+00:00', rules=[])
+        state['clobber_once'] = 'solvehetzner-ssh-test'
         with pytest.raises(RuntimeError, match='boom'):
             with ephemeral_ssh_access('prod', ip='198.51.100.42', desc='solvehetzner-ssh-test', ops_token='ops-tok') as info:
-                assert info['opened'] is True and info['cidr'] == '198.51.100.42/32'
+                assert info['opened'] is True and info['cidr'] == '198.51.100.42/32' and not state['locks']
                 assert any(r.get('description') == 'solvehetzner-ssh-test' for r in state['rules'])
                 raise RuntimeError('boom')
-        assert state['rules'] == [base_rule]
+        assert state['rules'] == [base_rule] and not state['locks']
 
-        state['rules'].append(dict(direction='in', protocol='tcp', port='22', source_ips=['198.51.100.5/32'], description='gha-deploy-old'))
+        state['rules'] += [dict(direction='in', protocol='tcp', port='22', source_ips=['198.51.100.5/32'], description='gha-deploy-old'),
+            dict(direction='in', protocol='tcp', port='22', source_ips=['198.51.100.6/32'], description='gha-assets-old')]
         dry = cleanup_ephemeral_ssh_rules('prod', ops_token='ops-tok', dry_run=True)
-        assert dry['stale_count'] == 1 and dry['cleaned'] is False and len(state['rules']) == 2
+        assert dry['stale_count'] == 2 and dry['cleaned'] is False and len(state['rules']) == 3
         cleaned = cleanup_ephemeral_ssh_rules('prod', ops_token='ops-tok')
-        assert cleaned['stale_count'] == 1 and cleaned['cleaned'] is True and state['rules'] == [base_rule]
+        assert cleaned['stale_count'] == 2 and cleaned['cleaned'] is True and state['rules'] == [base_rule] and not state['locks']
 
     seen_argv = []
     out = ssh_run(['pg_isready'], env='prod', node='db-1', app_host='203.0.113.10',
@@ -1172,7 +1198,7 @@ async def test_phase3_upgrade_hardening(tmp_path):
         assert dr['reboot_required'] == ['app-2'] and dr['venv_mismatches'] and len(dr['stale_ssh_rules']) == 1
         _mock_hetzner_inventory(rs)
         rs.get(f"{ENDPOINTS['cloud']}/firewalls").mock(return_value=httpx.Response(200, json=dict(
-            firewalls=[dict(id=1, name='ease-prod-app-fw', rules=[{**fw_rule, 'description': 'gha-deploy-stale'}])])))
+            firewalls=[dict(id=1, name='ease-prod-app-fw', rules=[{**fw_rule, 'description': 'gha-assets-stale'}])])))
         async with HetznerApi(env='prod', token='read-tok') as api:
             doc = await doctor(api, env='prod')
             assert any('orphaned ephemeral SSH' in i for i in doc['issues'])

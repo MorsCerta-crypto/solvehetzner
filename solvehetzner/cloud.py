@@ -12,7 +12,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import httpx, yaml
-from .client import HetznerClient, HetznerError
+from .client import EPHEMERAL_SSH_PREFIXES, HetznerClient, HetznerError
 from .models import HealthReport, ResultList
 
 # %% #daa2d797
@@ -107,7 +107,7 @@ async def list_snapshots(api)->ResultList:
 async def firewall_audit(
     api,
     *, env:str=None, # Optional env filter (`dev` or `prod` -> `ease-<env>-*`)
-    prefixes:tuple[str,...]=('solvehetzner-ssh-', 'gha-deploy-'), # Ephemeral SSH rule prefixes to flag
+    prefixes:tuple[str,...]=EPHEMERAL_SSH_PREFIXES, # Ephemeral SSH rule prefixes to flag
 )->dict:
     "Audit Hetzner firewalls for leftover ephemeral SSH rules, public SSH (port 22), and unexpected public ports."
     fws = await list_firewalls(api)

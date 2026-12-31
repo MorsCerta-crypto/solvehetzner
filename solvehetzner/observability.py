@@ -16,7 +16,7 @@ from pathlib import Path
 import httpx, yaml
 from fastcore.basics import AttrDict
 from fastcore.meta import delegates
-from .client import HetznerError, assert_read_only
+from .client import EPHEMERAL_SSH_PREFIXES, HetznerError, assert_read_only
 from .models import ResultList, md_badge, md_table, trunc
 from .redact import Redactor
 from .remote import COMPOSE_FILE, OBS_PORTS, REMOTE_APP_DIR, find_product, normalize_env, ssh_run, ssh_tunnel, target_nodes
@@ -611,7 +611,7 @@ def inspect_runtime_drift(
             if r.status_code == 200:
                 stale_ssh = [dict(firewall=fw.get('name', ''), description=str(ru.get('description') or ''), source_ips=list(ru.get('source_ips') or []))
                     for fw in (r.json() or {}).get('firewalls') or [] for ru in fw.get('rules') or []
-                    if str(ru.get('description') or '').startswith(('solvehetzner-ssh-', 'gha-deploy-'))]
+                    if str(ru.get('description') or '').startswith(EPHEMERAL_SSH_PREFIXES)]
         except Exception: pass
         finally:
             if own: cli.close()

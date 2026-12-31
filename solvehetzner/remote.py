@@ -9,11 +9,12 @@ __all__ = ['NODE_IPS', 'OBS_PORTS', 'REMOTE_APP_DIR', 'COMPOSE_FILE', 'REMOTE_DB
            'ssh_tunnel', 'find_product']
 
 # %% #r0000005
-import ipaddress, os, shlex, socket, subprocess, time
+import ipaddress, os, random, shlex, socket, subprocess, time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 import httpx
-from .client import ENDPOINTS, HetznerAuth, HetznerClient, HetznerError
+from .client import ENDPOINTS, EPHEMERAL_SSH_PREFIXES, HetznerAuth, HetznerClient, HetznerError
 
 
 # %% #r0000007
@@ -206,23 +207,89 @@ def _find_firewall(cli:HetznerClient, fw_name:str)->dict:
     if not fws: raise HetznerError(404, f'Hetzner firewall not found: {fw_name}', url='/firewalls')
     return fws[0]
 
-# %% #r000017b
-def _set_fw_ssh_rule(cli:HetznerClient, fw_name:str, desc:str, cidr:str=None)->dict:
-    for attempt in range(5):
+# %% #3b1d0793
+_FW_LOCK_TTL, _FW_LOCK_TIMEOUT = 90.0, 120.0
+_FW_RETRY_CODES = frozenset({409, 423, 429, 500, 502, 503, 504})
+
+def _parse_iso(ts:str):
+    if not ts: return None
+    try: return datetime.fromisoformat(ts.replace('Z', '+00:00'))
+    except ValueError: return None
+
+@contextmanager
+def _fw_lock(cli:HetznerClient, fw_name:str, *, ttl:float=_FW_LOCK_TTL, timeout:float=_FW_LOCK_TIMEOUT,
+    sleep_fn=time.sleep, now_fn=None, rand_fn=random.uniform):
+    "Serialize firewall mutations across runners via an unapplied `<fw>-lock` firewall."
+    now = now_fn or (lambda: datetime.now(timezone.utc))
+    lock_name, deadline, lock_id = f'{fw_name}-lock', time.monotonic() + timeout, None
+    while lock_id is None:
         try:
-            fw = _find_firewall(cli, fw_name)
-            orig = list(fw.get('rules') or [])
-            rules = [_clean_fw_rule(r) for r in orig if r.get('description') != desc]
-            if cidr: rules.append(dict(direction='in', protocol='tcp', port='22', source_ips=[cidr], description=desc))
-            elif len(rules) == len(orig): return dict(firewall=fw_name, firewall_id=fw['id'], description=desc, changed=False)
-            res = cli.request('POST', f"/firewalls/{fw['id']}/actions/set_rules", json=dict(rules=rules))
-            _wait_fw_actions(cli, res.get('actions'))
-            return dict(firewall=fw_name, firewall_id=fw['id'], description=desc, cidr=cidr, changed=True)
+            res = cli.request('POST', '/firewalls', json=dict(name=lock_name, rules=[], apply_to=[]))
+            lock_id = (res.get('firewall') or {}).get('id')
+            if lock_id is None: raise HetznerError(500, f'Lock firewall creation returned no id: {lock_name}', url='/firewalls')
         except HetznerError as e:
-            if e.status in (409, 423, 429, 500, 502, 503, 504) and attempt < 4:
-                time.sleep(0.5 * (attempt + 1))
+            if e.status == 409:
+                try: fws = (cli.request('GET', '/firewalls', params=dict(name=lock_name)) or {}).get('firewalls') or []
+                except HetznerError as ge:
+                    if ge.status not in _FW_RETRY_CODES or time.monotonic() >= deadline: raise
+                    sleep_fn(rand_fn(0.6, 1.6))
+                    continue
+                created = _parse_iso(str(fws[0].get('created', ''))) if fws else None
+                if created is not None and (now() - created).total_seconds() >= ttl:
+                    try: cli.request('DELETE', f"/firewalls/{fws[0]['id']}", allow_404=True)
+                    except HetznerError as de:
+                        if de.status not in (409, 423): raise
+                    continue
+                if time.monotonic() >= deadline: raise TimeoutError(f'Timed out waiting for Hetzner firewall lock: {lock_name}') from e
+                sleep_fn(rand_fn(0.6, 1.6))
+                continue
+            if e.status in _FW_RETRY_CODES and time.monotonic() < deadline:
+                sleep_fn(rand_fn(1.0, 2.5))
                 continue
             raise
+    try: yield lock_id
+    finally:
+        for attempt in range(4):
+            try:
+                cli.request('DELETE', f'/firewalls/{lock_id}', allow_404=True)
+                break
+            except HetznerError as e:
+                if e.status in _FW_RETRY_CODES and attempt < 3:
+                    sleep_fn(rand_fn(0.5, 1.5))
+                    continue
+                raise
+
+# %% #r000017b
+def _has_fw_rule(rules:list, desc:str, cidr:str=None)->bool:
+    return any(r.get('description') == desc and (cidr is None or cidr in (r.get('source_ips') or [])) for r in (rules or []))
+
+def _set_fw_ssh_rule(cli:HetznerClient, fw_name:str, desc:str, cidr:str=None, *, sleep_fn=time.sleep, **lock_kw)->dict:
+    with _fw_lock(cli, fw_name, sleep_fn=sleep_fn, **lock_kw):
+        for attempt in range(5):
+            try:
+                fw = _find_firewall(cli, fw_name)
+                orig = list(fw.get('rules') or [])
+                rules = [_clean_fw_rule(r) for r in orig if r.get('description') != desc]
+                if cidr:
+                    already = [r for r in orig if r.get('description') == desc]
+                    if len(already) == 1 and list(already[0].get('source_ips') or []) == [cidr]:
+                        return dict(firewall=fw_name, firewall_id=fw['id'], description=desc, cidr=cidr, changed=False)
+                    rules.append(dict(direction='in', protocol='tcp', port='22', source_ips=[cidr], description=desc))
+                elif len(rules) == len(orig): return dict(firewall=fw_name, firewall_id=fw['id'], description=desc, changed=False)
+                res = cli.request('POST', f"/firewalls/{fw['id']}/actions/set_rules", json=dict(rules=rules))
+                _wait_fw_actions(cli, res.get('actions'))
+                after = ((cli.request('GET', f"/firewalls/{fw['id']}") or {}).get('firewall') or {}).get('rules') or []
+                ok = _has_fw_rule(after, desc, cidr) if cidr else not _has_fw_rule(after, desc)
+                if ok: return dict(firewall=fw_name, firewall_id=fw['id'], description=desc, cidr=cidr, changed=True)
+                if attempt < 4:
+                    sleep_fn(0.5 * (attempt + 1))
+                    continue
+                raise HetznerError(409, f'Firewall rule state verification failed for {desc}', url=f"/firewalls/{fw['id']}")
+            except HetznerError as e:
+                if e.status in _FW_RETRY_CODES and attempt < 4:
+                    sleep_fn(0.5 * (attempt + 1))
+                    continue
+                raise
 
 # %% #r0000018
 @contextmanager
@@ -261,27 +328,29 @@ def ephemeral_ssh_access(
 # %% #r0000019
 def cleanup_ephemeral_ssh_rules(
     env:str='dev', # Target environment (`dev` or `prod`)
-    *, prefixes:tuple[str,...]=('solvehetzner-ssh-', 'gha-deploy-'), # Rule description prefixes to prune
+    *, prefixes:tuple[str,...]=EPHEMERAL_SSH_PREFIXES, # Rule description prefixes to prune
     firewall_name:str=None, # Hetzner firewall name (defaults to `ease-<env>-app-fw`)
     ops_token:str=None, # Explicit `HCLOUD_OPS_TOKEN`
     client:HetznerClient=None, # Optional pre-configured `HetznerClient`
     dry_run:bool=False, # Report stale rules without modifying the firewall
 )->dict:
     "Audit and remove leftover temporary SSH rules from `ease-<env>-app-fw`."
+    from contextlib import nullcontext
     senv = normalize_env(env)
     fw_name = firewall_name or f'ease-{senv}-app-fw'
     own = client is None
     cli = client or HetznerClient(ops_token=ops_token)
     try:
-        fw = _find_firewall(cli, fw_name)
-        orig = list(fw.get('rules') or [])
-        stale = [r for r in orig if any(str(r.get('description') or '').startswith(p) for p in prefixes)]
-        kept = [_clean_fw_rule(r) for r in orig if r not in stale]
-        removed = [dict(description=r.get('description'), source_ips=r.get('source_ips')) for r in stale]
-        if stale and not dry_run:
-            res = cli.request('POST', f"/firewalls/{fw['id']}/actions/set_rules", json=dict(rules=kept))
-            _wait_fw_actions(cli, res.get('actions'))
-        return dict(firewall=fw_name, stale_count=len(removed), removed=removed, dry_run=dry_run, cleaned=bool(stale and not dry_run))
+        with (nullcontext() if dry_run else _fw_lock(cli, fw_name)):
+            fw = _find_firewall(cli, fw_name)
+            orig = list(fw.get('rules') or [])
+            stale = [r for r in orig if any(str(r.get('description') or '').startswith(p) for p in prefixes)]
+            kept = [_clean_fw_rule(r) for r in orig if r not in stale]
+            removed = [dict(description=r.get('description'), source_ips=r.get('source_ips')) for r in stale]
+            if stale and not dry_run:
+                res = cli.request('POST', f"/firewalls/{fw['id']}/actions/set_rules", json=dict(rules=kept))
+                _wait_fw_actions(cli, res.get('actions'))
+            return dict(firewall=fw_name, stale_count=len(removed), removed=removed, dry_run=dry_run, cleaned=bool(stale and not dry_run))
     finally:
         if own: cli.close()
 
