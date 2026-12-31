@@ -1588,3 +1588,34 @@ def test_deploy_disk_guard_prune_and_systemd_schedule(tmp_path, monkeypatch):
     boot_sh = (app_d / 'bootstrap-app.sh').read_text()
     assert (app_d / 'systemd' / 'ease-docker-prune.timer').is_file() and 'grep -q' in boot_sh and 'systemctl enable --now' in boot_sh
 
+
+def test_remote_host_resolution_ops_fallback_and_fail_fast(monkeypatch):
+    from solvehetzner import remote as rem
+    from solvehetzner.client import HetznerAuth, HetznerError
+
+    for k in ('HCLOUD_READ_TOKEN', 'SOLVEHETZNER_TOKEN', 'HCLOUD_TOKEN', 'HCLOUD_OPS_TOKEN', 'EASE_DEV_APP_HOST', 'EASE_DEPLOY_HOST'):
+        monkeypatch.delenv(k, raising=False)
+    for c in (rem._APP_HOST_CACHE, rem._NODES_CACHE, rem._DYNAMIC_NODE_IPS): c.clear()
+    srv = dict(name='ease-dev-app-1', labels=dict(environment='dev', role='app'), public_net=dict(ipv4=dict(ip='203.0.113.55')), private_net=[dict(ip='10.24.0.10')])
+    _servers = lambda req: httpx.Response(200, json=dict(servers=[srv] if req.headers.get('Authorization') == 'Bearer ops-dev-tok' else []))
+
+    monkeypatch.setenv('HCLOUD_TOKEN', 'read-other-proj')
+    monkeypatch.setenv('HCLOUD_OPS_TOKEN', 'ops-dev-tok')
+    with respx.mock(assert_all_called=False) as rs:
+        rs.get(f"{ENDPOINTS['cloud']}/servers").mock(side_effect=_servers)
+        assert rem.resolve_app_host('dev', use_cache=False) == '203.0.113.55'
+        assert rem.resolve_nodes('dev', 'app', use_cache=False) == ['app-1']
+        monkeypatch.delenv('HCLOUD_TOKEN', raising=False)
+        rem._APP_HOST_CACHE.clear()
+        with pytest.raises(HetznerError): HetznerAuth().get_token()
+        assert rem.resolve_host('dev', 'app-1')['target'] == 'easeops@203.0.113.55'
+
+    monkeypatch.delenv('HCLOUD_OPS_TOKEN', raising=False)
+    rem._APP_HOST_CACHE.clear()
+    fw_called = []
+    monkeypatch.setattr(rem, 'ephemeral_ssh_access', lambda *a, **k: fw_called.append(a))
+    monkeypatch.setattr(rem.socket, 'getaddrinfo', lambda *a, **k: (_ for _ in ()).throw(OSError('no dns')))
+    monkeypatch.setattr(rem.subprocess, 'run', lambda argv, **kw: type('CP', (), dict(returncode=0, stdout='hostname ease-dev-app-1\n', stderr=''))())
+    with pytest.raises(RuntimeError, match='Cannot resolve SSH bastion.*no Hetzner API token'): rem.ssh_run('true', env='dev', open_ssh=True)
+    assert not fw_called
+

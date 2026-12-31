@@ -42,6 +42,29 @@ _APP_HOST_CACHE, _DYNAMIC_NODE_IPS, _NODES_CACHE = {}, {}, {}
 _DEFAULT_NODES = {('prod', 'app'): ['app-1', 'app-2'], ('dev', 'app'): ['app-1'],
     ('prod', 'db'): ['db-1'], ('dev', 'db'): ['db-1'], ('prod', 'obs'): ['obs-1'], ('dev', 'obs'): ['obs-1']}
 
+def _hetzner_servers(params:dict, *, token:str=None, ops_token:str=None, http_client:httpx.Client=None)->tuple[list, str|None]:
+    toks = [token] if token else []
+    if not token:
+        try: toks.append(HetznerAuth().get_token())
+        except HetznerError: pass
+    ops = ops_token if token else (ops_token or os.environ.get('HCLOUD_OPS_TOKEN'))
+    if ops and ops not in toks: toks.append(ops)
+    if not toks: return [], 'no Hetzner API token configured (HCLOUD_READ_TOKEN, HCLOUD_TOKEN, or HCLOUD_OPS_TOKEN)'
+    own, cli, last_err = http_client is None, http_client or httpx.Client(timeout=10.0), None
+    try:
+        for tok in toks:
+            try:
+                r = cli.get(f"{ENDPOINTS['cloud']}/servers", params=params, headers=HetznerAuth(token=tok).headers())
+                if r.status_code == 200:
+                    srvs = (r.json() or {}).get('servers') or []
+                    if srvs: return srvs, None
+                    last_err = f"server {params.get('name') or params.get('label_selector') or 'server'!r} not found in Hetzner project"
+                else: last_err = f'Hetzner API returned HTTP {r.status_code}'
+            except Exception as e: last_err = f'{type(e).__name__}: {e}'
+        return [], last_err
+    finally:
+        if own: cli.close()
+
 def resolve_nodes(
     env:str='dev', # Target environment (`dev`, `prod`, or `local`)
     role:str='app', # Server role label (`app`, `db`, or `obs`)
@@ -54,28 +77,20 @@ def resolve_nodes(
     if senv == 'local': return ['local']
     ckey, fallback = (senv, role), list(_DEFAULT_NODES.get((senv, role), [f'{role}-1']))
     if use_cache and ckey in _NODES_CACHE: return list(_NODES_CACHE[ckey])
-    try: hdrs = HetznerAuth(token=token).headers()
-    except HetznerError: return fallback
-    own, cli = http_client is None, http_client or httpx.Client(timeout=10.0)
-    try:
-        r = cli.get(f"{ENDPOINTS['cloud']}/servers", params=dict(label_selector=f'environment={senv},role={role}'), headers=hdrs)
-        if r.status_code != 200: return fallback
-        nodes = []
-        for srv in (r.json() or {}).get('servers') or []:
-            lbls = srv.get('labels') or {}
-            nd = lbls.get('node') or str(srv.get('name') or '').removeprefix(f'ease-{senv}-')
-            if not nd: continue
-            if nd not in nodes: nodes.append(nd)
-            pnet = (srv.get('private_net') or [{}])[0]
-            if pnet.get('ip'): _DYNAMIC_NODE_IPS[(senv, nd)] = pnet['ip']
-            pub = ((srv.get('public_net') or {}).get('ipv4') or {}).get('ip')
-            if pub: _APP_HOST_CACHE[(senv, nd)] = pub
-        nodes.sort()
-        if nodes and use_cache: _NODES_CACHE[ckey] = list(nodes)
-        return nodes or fallback
-    except Exception: return fallback
-    finally:
-        if own: cli.close()
+    srvs, _ = _hetzner_servers(dict(label_selector=f'environment={senv},role={role}'), token=token, http_client=http_client)
+    nodes = []
+    for srv in srvs:
+        lbls = srv.get('labels') or {}
+        nd = lbls.get('node') or str(srv.get('name') or '').removeprefix(f'ease-{senv}-')
+        if not nd: continue
+        if nd not in nodes: nodes.append(nd)
+        pnet = (srv.get('private_net') or [{}])[0]
+        if pnet.get('ip'): _DYNAMIC_NODE_IPS[(senv, nd)] = pnet['ip']
+        pub = ((srv.get('public_net') or {}).get('ipv4') or {}).get('ip')
+        if pub: _APP_HOST_CACHE[(senv, nd)] = pub
+    nodes.sort()
+    if nodes and use_cache: _NODES_CACHE[ckey] = list(nodes)
+    return nodes or fallback
 
 def target_nodes(
     env:str='dev', # Target environment (`dev`, `prod`, or `local`)
@@ -91,33 +106,30 @@ def target_nodes(
 
 
 # %% #8b4d489f
+def _resolve_app_host(env:str='dev', *, node:str='app-1', token:str=None, ops_token:str=None,
+    http_client:httpx.Client=None, use_cache:bool=True)->tuple[str|None, str|None]:
+    senv = normalize_env(env)
+    if senv == 'local': return None, None
+    key = (senv, node)
+    if use_cache and key in _APP_HOST_CACHE: return _APP_HOST_CACHE[key], None
+    srvs, err = _hetzner_servers(dict(name=f'ease-{senv}-{node}'), token=token, ops_token=ops_token, http_client=http_client)
+    ip = ((srvs[0].get('public_net') or {}).get('ipv4') or {}).get('ip') if srvs else None
+    if not ip: return None, err or f"server 'ease-{senv}-{node}' has no public IPv4"
+    if use_cache: _APP_HOST_CACHE[key] = ip
+    return ip, None
+
 def resolve_app_host(
     env:str='dev', # Target environment (`dev` or `prod`)
     *, node:str='app-1', # Public Hetzner server suffix (`app-1` or `app-2`)
     token:str=None, # Optional read-only Hetzner API token
+    ops_token:str=None, # Optional `HCLOUD_OPS_TOKEN` fallback for server discovery
     http_client:httpx.Client=None, # Optional `httpx.Client` (for testing)
     use_cache:bool=True, # Cache resolved IPv4 per `(env, node)` in-process
 )->str|None:
-    "Resolve the public IPv4 of `ease-<env>-<node>` via the read-only Hetzner Cloud API."
-    senv = normalize_env(env)
-    if senv == 'local': return None
-    key = (senv, node)
-    if use_cache and key in _APP_HOST_CACHE: return _APP_HOST_CACHE[key]
-    try: hdrs = HetznerAuth(token=token).headers()
-    except HetznerError: return None
-    own = http_client is None
-    cli = http_client or httpx.Client(timeout=10.0)
-    try:
-        r = cli.get(f"{ENDPOINTS['cloud']}/servers", params=dict(name=f'ease-{senv}-{node}'), headers=hdrs)
-        if r.status_code != 200: return None
-        srvs = (r.json() or {}).get('servers') or []
-        ip = ((srvs[0].get('public_net') or {}).get('ipv4') or {}).get('ip') if srvs else None
-        if ip and use_cache: _APP_HOST_CACHE[key] = ip
-        return ip
-    except Exception: return None
-    finally:
-        if own: cli.close()
+    "Resolve the public IPv4 of `ease-<env>-<node>` via the Hetzner Cloud API."
+    return _resolve_app_host(env, node=node, token=token, ops_token=ops_token, http_client=http_client, use_cache=use_cache)[0]
 
+# %% #7c217569
 def resolve_ssh_identity(
     env:str='dev', # Target environment (`dev` or `prod`)
     identity:str=None, # Explicit SSH private key path
@@ -137,23 +149,25 @@ def resolve_host(
     user:str=None, # SSH user (defaults to `EASE_DEPLOY_USER` or `easeops`)
     identity:str=None, # Optional SSH private key path (auto-detected if omitted)
     auto_ip:bool=True, # Auto-discover `ease-<env>-app-1` IPv4 via Hetzner Cloud API
+    ops_token:str=None, # Optional `HCLOUD_OPS_TOKEN` fallback for server discovery
 )->dict:
     "Resolve SSH target, jump host, identity key, and private IP for a Hetzner node."
     senv = normalize_env(env)
     ssh_user = user or os.environ.get('EASE_DEPLOY_USER') or 'easeops'
     env_key = f'EASE_{senv.upper()}_APP_HOST'
-    bastion = app_host or os.environ.get(env_key) or os.environ.get('EASE_DEPLOY_HOST')
-    if not bastion and auto_ip and senv != 'local': bastion = resolve_app_host(senv)
-    bastion = bastion or f'ease-{senv}-app-1'
-    key_path = resolve_ssh_identity(senv, identity)
     canon = dict(app='app-1', db='db-1', obs='obs-1').get(node, node)
     priv_ip = _DYNAMIC_NODE_IPS.get((senv, canon)) or NODE_IPS.get(canon)
-    if canon == 'app-1':
-        return dict(env=senv, node=canon, target=f'{ssh_user}@{bastion}', jump=None, private_ip=priv_ip, bastion=bastion, identity=key_path)
-    if priv_ip:
-        return dict(env=senv, node=canon, target=f'{ssh_user}@{priv_ip}', jump=f'{ssh_user}@{bastion}', private_ip=priv_ip, bastion=bastion, identity=key_path)
+    bastion = app_host or os.environ.get(env_key) or os.environ.get('EASE_DEPLOY_HOST')
+    bastion_error = None
+    if (canon == 'app-1' or priv_ip) and not bastion and auto_ip and senv != 'local':
+        bastion, bastion_error = _resolve_app_host(senv, ops_token=ops_token)
+    bastion = bastion or f'ease-{senv}-app-1'
+    key_path = resolve_ssh_identity(senv, identity)
+    base = dict(env=senv, node=canon, bastion=bastion, identity=key_path)
+    if canon == 'app-1': return dict(**base, target=f'{ssh_user}@{bastion}', jump=None, private_ip=priv_ip, bastion_error=bastion_error)
+    if priv_ip: return dict(**base, target=f'{ssh_user}@{priv_ip}', jump=f'{ssh_user}@{bastion}', private_ip=priv_ip, bastion_error=bastion_error)
     target = canon if '@' in canon else f'{ssh_user}@{canon}'
-    return dict(env=senv, node=canon, target=target, jump=None, private_ip=None, bastion=bastion, identity=key_path)
+    return dict(**base, target=target, jump=None, private_ip=None, bastion_error=None)
 
 
 # %% #r0000016
@@ -299,6 +313,20 @@ def build_ssh_cmd(
     return args
 
 # %% #r0000023
+def _ensure_bastion_resolvable(info:dict):
+    err, host = info.get('bastion_error'), info['bastion']
+    if not err: return
+    try:
+        socket.getaddrinfo(host, None)
+        return
+    except OSError: pass
+    try:
+        cp = subprocess.run(['ssh', '-G', host], capture_output=True, text=True, timeout=5, check=False)
+        if cp.returncode == 0 and any(ln.split(None, 1)[1].strip() != host for ln in cp.stdout.splitlines() if ln.startswith('hostname ')): return
+    except Exception: pass
+    hint = f"Set EASE_{info['env'].upper()}_APP_HOST, add Host {host} to ~/.ssh/config, or set HCLOUD_READ_TOKEN/HCLOUD_TOKEN/HCLOUD_OPS_TOKEN."
+    raise RuntimeError(f"Cannot resolve SSH bastion {host!r} ({err}). {hint}")
+
 def ssh_run(
     cmd:str|list[str], # Command string or argv list to execute remotely
     *, env:str='dev', # Target environment (`dev` or `prod`)
@@ -314,7 +342,8 @@ def ssh_run(
     **ssh_kw,
 )->dict:
     "Execute a command on a Hetzner node via SSH (with automatic ProxyJump for private nodes)."
-    info = resolve_host(env, node, app_host=app_host, user=user, identity=ssh_kw.pop('identity', None))
+    info = resolve_host(env, node, app_host=app_host, user=user, identity=ssh_kw.pop('identity', None), ops_token=ops_token)
+    if runner is None: _ensure_bastion_resolvable(info)
     argv = build_ssh_cmd(info['target'], cmd, jump=info['jump'], identity=info.get('identity'),
         ipv4_only=open_ssh or ssh_kw.pop('ipv4_only', False), **ssh_kw)
     def _exec():
@@ -367,7 +396,8 @@ def ssh_tunnel(
     "Open a local SSH port-forward to a private Hetzner service (`obs-1` or `db-1`) and close it on exit."
     port_num = OBS_PORTS[remote_port] if isinstance(remote_port, str) else int(remote_port)
     tgt_node = node or ('db-1' if remote_port == 'postgres' or port_num == 5432 else 'obs-1')
-    info = resolve_host(env, tgt_node, app_host=app_host, user=user, identity=ssh_kw.pop('identity', None))
+    info = resolve_host(env, tgt_node, app_host=app_host, user=user, identity=ssh_kw.pop('identity', None), ops_token=ops_token)
+    _ensure_bastion_resolvable(info)
     lport = local_port or _free_local_port()
     rhost = remote_host or ('127.0.0.1' if port_num == 3000 else (info['private_ip'] or '127.0.0.1'))
     bastion_target = info['jump'] or info['target']
