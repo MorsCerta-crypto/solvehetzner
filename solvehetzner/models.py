@@ -48,7 +48,7 @@ class ResultList(L):
         foot = ' | '.join(([f'PII redaction active ({self.redacted} replacements)'] if self.redacted else []) +
             ([f'Warnings: {"; ".join(self._warnings[:3])}'] if self._warnings else [])) or None
         if self._cols: return md_table(list(self), self._cols, title=self._title, footer=foot)
-        if not len(self): return f'### {self._title}\n\n_No items found._' if self._title else '_No items found._'
+        if not len(self): return md_table([], [], title=self._title, footer=foot)
         cols = [(k, k) for k in list(self[0].keys())[:7]] if isinstance(self[0], dict) else []
         return md_table(list(self), cols, title=self._title, footer=foot) if cols else repr(self)
 

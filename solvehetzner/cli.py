@@ -46,6 +46,9 @@ metrics.uptime observability:uptime_status
 bugsink.issues observability:bugsink_issues
 bugsink.event observability:bugsink_event
 uptime observability:uptime_status
+logs.query observability:loki_query
+logs.errors observability:loki_errors
+logs.trace observability:loki_trace
 logs.live observability:docker_logs
 logs.caddy observability:caddy_logs
 logs.recent observability:recent_errors
@@ -102,6 +105,9 @@ obs.bootstrap infra:bootstrap_obs"""
 _DISPATCH = {(tuple(k.split('.', 1)) if '.' in k else (k, None)): v for k, v in (ln.split() for ln in _DISPATCH_SPEC.splitlines())}
 
 def _run_dispatch(op:str, subop:str|None, as_json:bool, params:dict)->str|None:
+    if subop is None:
+        target = ALIASES.get(op, op)
+        if '.' in target: op, subop = target.split('.', 1)
     spec = _DISPATCH.get((op, subop))
     if not spec: return None
     mod_name, fn_name = spec.split(':', 1)
@@ -209,6 +215,9 @@ async def run_cli(op:str, subop:str=None, env:str=None, product:str=None, as_jso
     "Execute a solvehetzner CLI operation (read-only by default; explicit ops subcommands require ops tokens/S3 creds)."
     call_params = dict(ops_kw, env=env, product=product, zone=zone)
     if no_redact: call_params['redact'] = False
+    if api is not None:
+        if api.loki_url: call_params.setdefault('loki_url', api.loki_url)
+        if env is None and api.env: call_params['env'] = api.env
     if (dispatched := _run_dispatch(op, subop, as_json=as_json, params=call_params)) is not None: return dispatched
     gated_key = f'{op}-{subop}' if subop else op
     if (gated := _run_gated_op(gated_key, env=env, product=product, zone=zone, **ops_kw)) is not None: return gated

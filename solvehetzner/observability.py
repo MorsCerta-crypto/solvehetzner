@@ -4,8 +4,9 @@
 
 # %% auto #0
 __all__ = ['METRIC_PRESETS', 'query_metrics', 'query_metrics_range', 'live_metrics', 'bugsink_issues', 'bugsink_event',
-           'uptime_status', 'docker_logs', 'caddy_logs', 'recent_errors', 'container_status', 'inspect_service',
-           'inspect_diff_config', 'inspect_runtime_drift', 'TriageReport', 'triage']
+           'uptime_status', 'docker_logs', 'caddy_logs', 'loki_query', 'loki_errors', 'loki_trace', 'recent_errors',
+           'container_status', 'inspect_service', 'inspect_diff_config', 'inspect_runtime_drift', 'TriageReport',
+           'triage']
 
 # %% #o0000005
 import difflib, json, os, re, shlex, subprocess
@@ -14,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import httpx, yaml
 from fastcore.basics import AttrDict
+from fastcore.meta import delegates
 from .client import HetznerError, assert_read_only
 from .models import ResultList, md_badge, md_table, trunc
 from .redact import Redactor
@@ -158,6 +160,13 @@ def live_metrics(
     return ResultList(rows, cols=[('KPI', 'kpi'), ('Series', 'series'), ('Value', 'value'), ('Status', 'status')],
         title=f'Live Metrics ({normalize_env(env)})', warnings=warns)
 
+# %% #dc21c398
+def _bugsink_headers(token:str=None, *, http_client=None)->dict:
+    tok = (token or os.environ.get('BUGSINK_TOKEN') or '').strip()
+    if tok: return {'Authorization': f'Bearer {tok}', 'Accept': 'application/json'}
+    if http_client is not None: return {'Accept': 'application/json'}
+    raise ValueError('BUGSINK_TOKEN is not set. Export BUGSINK_TOKEN (or pass token=) from your obs bootstrap secrets, or run `cd /srv/ease-obs && docker compose exec -T bugsink bugsink-manage create_auth_token` on obs-1.')
+
 # %% #o0000020
 def bugsink_issues(
     *, env:str='dev', # Target environment (`dev`, `prod`, or `local`)
@@ -171,8 +180,7 @@ def bugsink_issues(
     **ssh_kw,
 )->ResultList:
     "List recent PII-redacted Bugsink issues."
-    tok = token or os.environ.get('BUGSINK_TOKEN')
-    hdrs = {'Authorization': f'Bearer {tok}', 'Accept': 'application/json'} if tok else {'Accept': 'application/json'}
+    hdrs = _bugsink_headers(token, http_client=http_client)
     red = Redactor(enabled=True, redact_ips=True)
     params = {}
     if product: params['project'] = product
@@ -205,8 +213,7 @@ def bugsink_event(
     **ssh_kw,
 )->dict:
     "Fetch the latest PII-redacted event and stacktrace summary for a Bugsink issue."
-    tok = token or os.environ.get('BUGSINK_TOKEN')
-    hdrs = {'Authorization': f'Bearer {tok}', 'Accept': 'application/json'} if tok else {'Accept': 'application/json'}
+    hdrs = _bugsink_headers(token, http_client=http_client)
     red = Redactor(enabled=True, redact_ips=True)
     with _with_obs_url('bugsink', url=url, env=env, open_ssh=open_ssh, **ssh_kw) as base:
         ev = _obs_get(f'{base}/api/canonical/0/issues/{issue_id}/events/latest/', headers=hdrs, http_client=http_client, redactor=red)
@@ -337,6 +344,60 @@ def caddy_logs(
     return ResultList(rows, cols=[('Time', 'timestamp'), ('Status', 'status'), ('Host', 'host'),
         ('URI', 'uri'), ('Message', 'message')], title=f'Caddy Logs ({status_filter}, {normalize_env(env)})', redacted=red.count)
 
+# %% #e1f8980b
+def loki_query(
+    query:str=None, # LogQL query (defaults to product filter or `{service=~".+"}`)
+    *, env:str='dev', # Target environment (`dev`, `prod`, or `local`)
+    product:str=None, # Optional product label filter
+    hours:float=1.0, # Lookback window in hours
+    limit:int=100, # Max log lines
+    loki_url:str=None, # Direct Loki URL (else `HETZNER_LOKI_URL` / SSH tunnel)
+    open_ssh:bool=False, # Temporarily open `/32` SSH rule
+    http_client:httpx.Client=None, # Optional pre-configured httpx.Client
+    title:str=None, # Optional ResultList heading
+    **kwargs,
+)->ResultList:
+    "Query Grafana Loki over `HETZNER_LOKI_URL` or an ephemeral SSH tunnel with PII redaction."
+    red, end = Redactor(enabled=True, redact_ips=True), datetime.now(timezone.utc)
+    q = query or (f'{{product="{product}"}}' if product else '{service=~".+"}')
+    params = dict(query=q, start=str(int((end - timedelta(hours=hours)).timestamp() * 1e9)),
+        end=str(int(end.timestamp() * 1e9)), limit=limit)
+    with _with_obs_url('loki', url=loki_url, env=env, open_ssh=open_ssh, **kwargs) as base:
+        data = _obs_get(f'{base}/loki/api/v1/query_range', params=params, http_client=http_client, redactor=red)
+    rows = [dict(timestamp=datetime.fromtimestamp(int(ts) / 1e9, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        service=(s.get('stream') or {}).get('service') or (s.get('stream') or {}).get('product', ''), message=line)
+        for s in (data.get('data') or {}).get('result') or [] for ts, line in s.get('values') or []]
+    return ResultList(rows[:limit], cols=[('Time', 'timestamp'), ('Service', 'service'), ('Message', 'message')],
+        title=title or f'Loki Logs ({normalize_env(env)})', redacted=red.count)
+
+# %% #5403736e
+@delegates(loki_query, keep=True, but=['query'])
+def loki_errors(
+    *, product:str=None, # Optional product label filter
+    hours:float=24.0, # Lookback window in hours
+    title:str=None, # Optional ResultList heading
+    **kwargs,
+)->ResultList:
+    "Query ERROR/5xx/exception logs from Loki via `HETZNER_LOKI_URL` or an SSH tunnel."
+    sel = f'{{product="{product}"}}' if product else '{service=~".+"}'
+    return loki_query(f'{sel} |~ "(?i)error|5[0-9]{{2}}|exception|traceback"', hours=hours,
+        title=title or f"Loki Errors ({normalize_env(kwargs.get('env', 'dev'))})", **kwargs)
+
+# %% #2ac27228
+@delegates(loki_query, keep=True, but=['query'])
+def loki_trace(
+    request_id:str, # X-Request-Id substring to trace across Loki
+    *, product:str=None, # Optional product label filter
+    hours:float=24.0, # Lookback window in hours
+    title:str=None, # Optional ResultList heading
+    **kwargs,
+)->ResultList:
+    "Trace all redacted Loki log lines matching an X-Request-Id via `HETZNER_LOKI_URL` or an SSH tunnel."
+    sel = f'{{product="{product}"}}' if product else '{service=~".+"}'
+    rid = request_id.replace('\\', '\\\\').replace('"', '\\"')
+    return loki_query(f'{sel} |= "{rid}"', hours=hours,
+        title=title or f"Loki Trace {request_id} ({normalize_env(kwargs.get('env', 'dev'))})", **kwargs)
+
 # %% #o0000029
 def recent_errors(
     *, env:str='dev', # Target environment (`dev`, `prod`, or `local`)
@@ -351,21 +412,10 @@ def recent_errors(
     **ssh_kw,
 )->dict:
     "Fetch recent error logs from Loki, automatically falling back to `docker_logs` if Loki is unreachable."
-    red = Redactor(enabled=True, redact_ips=True)
     try:
-        sel = f'{{product="{product}"}}' if product else '{service=~".+"}'
-        q = f'{sel} |~ "(?i)error|5[0-9]{{2}}|exception|traceback"'
-        end = datetime.now(timezone.utc)
-        params = dict(query=q, start=str(int((end - timedelta(hours=hours)).timestamp() * 1e9)),
-            end=str(int(end.timestamp() * 1e9)), limit=limit)
-        with _with_obs_url('loki', url=loki_url, env=env, open_ssh=open_ssh, **ssh_kw) as base:
-            data = _obs_get(f'{base}/loki/api/v1/query_range', params=params, http_client=http_client, redactor=red)
-        rows = [dict(timestamp=datetime.fromtimestamp(int(ts) / 1e9, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-            service=(s.get('stream') or {}).get('service') or (s.get('stream') or {}).get('product', ''), message=line)
-            for s in (data.get('data') or {}).get('result') or [] for ts, line in s.get('values') or []]
-        return dict(source='loki', count=len(rows[:limit]),
-            logs=ResultList(rows[:limit], cols=[('Time', 'timestamp'), ('Service', 'service'), ('Message', 'message')],
-                title=f'Recent Errors via Loki ({normalize_env(env)})', redacted=red.count), warning=None)
+        logs = loki_errors(env=env, product=product, hours=hours, limit=limit, loki_url=loki_url, open_ssh=open_ssh,
+            http_client=http_client, title=f'Recent Errors via Loki ({normalize_env(env)})', **ssh_kw)
+        return dict(source='loki', count=len(logs), logs=logs, warning=None)
     except Exception as e:
         mins = max(1, int(round(hours * 60)))
         dl = docker_logs(product, env=env, since=f'{mins}m', tail=limit, compose_dir=compose_dir,

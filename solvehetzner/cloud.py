@@ -134,11 +134,11 @@ async def query_logs(api, query:str=None, product:str=None, hours:float=1, limit
     "Query Grafana Loki LogQL (`HETZNER_LOKI_URL`) with automatic PII redaction."
     if not api.loki_url: return ResultList([], warnings=['Set HETZNER_LOKI_URL or pass loki_url= to query Loki logs.'], title='Hetzner Logs')
     prod, end = product or api.product, datetime.now(timezone.utc)
-    q = query or (f'{{product="{prod}"}}' if prod else '{job=~".+"}')
+    q = query or (f'{{product="{prod}"}}' if prod else '{service=~".+"}')
     data = await api.get(f"{api.loki_url.rstrip('/')}/loki/api/v1/query_range",
         params=dict(query=q, start=str(int((end - timedelta(hours=hours)).timestamp() * 1e9)), end=str(int(end.timestamp() * 1e9)), limit=limit))
     rows = [dict(timestamp=datetime.fromtimestamp(int(ts) / 1e9, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-        product=(s.get('stream') or {}).get('product', ''), level=(s.get('stream') or {}).get('level', ''), message=line)
+        product=(s.get('stream') or {}).get('product') or (s.get('stream') or {}).get('service', ''), level=(s.get('stream') or {}).get('level', ''), message=line)
         for s in (data.get('data') or {}).get('result') or [] for ts, line in s.get('values') or []]
     return _rl(rows[:limit], [('Time', 'timestamp'), ('Product', 'product'), ('Level', 'level'), ('Message', 'message')], 'Hetzner Logs', redacted=api.redactor.count)
 
@@ -146,13 +146,14 @@ async def query_logs(api, query:str=None, product:str=None, hours:float=1, limit
 async def error_logs(api, product:str=None, hours:float=24, limit:int=100)->ResultList:
     "Fetch ERROR/5xx logs from Loki for one or all products."
     prod = product or api.product
-    sel = f'{{product="{prod}"}}' if prod else '{job=~".+"}'
-    return await query_logs(api, query=f'{sel} |~ "(?i)error|5[0-9]{{2}}|exception"', product=prod, hours=hours, limit=limit)
+    sel = f'{{product="{prod}"}}' if prod else '{service=~".+"}'
+    return await query_logs(api, query=f'{sel} |~ "(?i)error|5[0-9]{{2}}|exception|traceback"', product=prod, hours=hours, limit=limit)
 
 # %% #60295988
 async def trace_logs(api, request_id:str, hours:float=24, limit:int=100)->ResultList:
     "Trace all redacted log lines matching an X-Request-Id across Loki."
-    return await query_logs(api, query=f'{{job=~".+"}} |= "{request_id}"', hours=hours, limit=limit)
+    rid = request_id.replace('\\', '\\\\').replace('"', '\\"')
+    return await query_logs(api, query=f'{{service=~".+"}} |= "{rid}"', hours=hours, limit=limit)
 
 # %% #e597678c
 async def health(api, env:str=None)->HealthReport:
