@@ -1559,9 +1559,12 @@ def test_deploy_disk_guard_prune_and_systemd_schedule(tmp_path, monkeypatch):
     assert seen.index(['docker', 'image', 'prune', '-a', '-f', '--filter', 'until=24h']) < seen.index(['docker', 'pull', digest])
 
     seen.clear()
+    bkp_called = []
     monkeypatch.setattr(shutil, 'disk_usage', lambda p: DU(75 * gib, 0, 1 * gib))
-    with pytest.raises(RuntimeError, match='Insufficient disk space'): deploy('steuer', digest, env='dev', env_file=tmp_path / '.env')
-    assert not any(c[:2] == ['docker', 'pull'] for c in seen)
+    with pytest.raises(RuntimeError, match='Insufficient disk space'):
+        deploy('steuer', digest, env='dev', migration_cmd=['migrate'], backup_fn=lambda db: bkp_called.append(db), env_file=tmp_path / '.env')
+    assert ['docker', 'image', 'prune', '-a', '-f', '--filter', 'until=24h'] in seen and ['docker', 'image', 'prune', '-a', '-f'] in seen
+    assert not bkp_called and not any(c[:2] == ['docker', 'pull'] for c in seen)
 
     ssh_cmds = []
     def _low_ssh(argv, inp, to):
@@ -1579,5 +1582,6 @@ def test_deploy_disk_guard_prune_and_systemd_schedule(tmp_path, monkeypatch):
     assert 'until=168h' in render_stack(ws, env='dev')['schedules']['ease-docker-prune']['service']
     out = prepare_remote_bootstrap(ws, tmp_path / 'bundle', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
     app_d = tmp_path / 'bundle' / 'app'
-    assert (app_d / 'systemd' / 'ease-docker-prune.timer').is_file() and 'systemctl enable --now' in (app_d / 'bootstrap-app.sh').read_text()
+    boot_sh = (app_d / 'bootstrap-app.sh').read_text()
+    assert (app_d / 'systemd' / 'ease-docker-prune.timer').is_file() and 'grep -q' in boot_sh and 'systemctl enable --now' in boot_sh
 

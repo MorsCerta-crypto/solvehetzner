@@ -1094,7 +1094,7 @@ fi
 if [ -d systemd ] && command -v systemctl >/dev/null 2>&1; then
   sudo cp systemd/*.service systemd/*.timer /etc/systemd/system/ 2>/dev/null || true
   sudo systemctl daemon-reload
-  for t in systemd/*.timer; do [ -e "$t" ] && sudo systemctl enable --now "$(basename "$t")"; done
+  for t in systemd/*.timer; do if [ -e "$t" ] && grep -q '^OnCalendar=.\+' "$t"; then sudo systemctl enable --now "$(basename "$t")"; fi; done
 fi
 docker compose up -d --wait caddy pypi-proxy
 if [ "${2:-}" = "--with-zitadel" ]; then docker compose up -d --wait zitadel zitadel-login; fi

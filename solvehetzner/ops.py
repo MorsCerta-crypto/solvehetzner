@@ -902,8 +902,8 @@ def _free_root_gib(*, env:str='dev', remote:bool=False, node:str='app-1', app_ho
     parts = lines[1].split() if len(lines) >= 2 else []
     return int(parts[3]) / (1024 * 1024) if len(parts) >= 4 and parts[3].isdigit() else None
 
-def _prune_docker_images(nodes:list[str], until:str, **rem_kw):
-    cmd = ['docker', 'image', 'prune', '-a', '-f', '--filter', f'until={until}']
+def _prune_docker_images(nodes:list[str], until:str='', **rem_kw):
+    cmd = ['docker', 'image', 'prune', '-a', '-f'] + (['--filter', f'until={until}'] if until else [])
     for nd in nodes:
         try:
             if rem_kw.get('remote'):
@@ -915,9 +915,10 @@ def _prune_docker_images(nodes:list[str], until:str, **rem_kw):
 def _ensure_deploy_disk_space(nodes:list[str], min_free_gb:float, **rem_kw):
     for nd in nodes:
         free = _free_root_gib(node=nd, **rem_kw)
-        if free is None or free >= min_free_gb: continue
-        _prune_docker_images([nd], '24h', **rem_kw)
-        free = _free_root_gib(node=nd, **rem_kw)
+        for until in ('24h', ''):
+            if free is None or free >= min_free_gb: break
+            _prune_docker_images([nd], until, **rem_kw)
+            free = _free_root_gib(node=nd, **rem_kw)
         if free is not None and free < min_free_gb:
             raise RuntimeError(f'Insufficient disk space on {nd} (/): {free:.1f} GiB free < {min_free_gb:.1f} GiB required after docker image prune.')
 
@@ -1012,9 +1013,9 @@ def deploy(product:str, digest:str, *, previous_digest:str=None, env:str='dev', 
         for nd in reversed(updated_nodes):
             _run_on(nd, ['docker', 'compose', 'up', '-d', '--no-deps', '--force-recreate', *services], {img_var: previous_digest})
     eff_meta = {**meta, 'rollback_compatible': rb_compat, 'destructive': is_destr}
+    if not dry_run and runner is None and min_free_gb > 0: _ensure_deploy_disk_space(tgt_nodes, min_free_gb, **rem_kw)
     bkp_key = _run_pre_deploy_backup(product, eff_meta, env=env, db_name=db_name, db_url=db_url,
         backup_bucket=backup_bucket, backup_key=backup_key, backup_fn=backup_fn, allow_no_backup=allow_no_backup, dry_run=dry_run) if mig_cmd else None
-    if not dry_run and runner is None and min_free_gb > 0: _ensure_deploy_disk_space(tgt_nodes, min_free_gb, **rem_kw)
     _run_on(tgt_nodes[0], ['docker', 'pull', digest])
     if mig_cmd: _run_on(tgt_nodes[0], ['docker', 'run', '--rm', '--env-file', f'./secrets/{env}/{product}-migrate.env', digest] + mig_cmd)
     hc = (http_client or httpx.Client(timeout=10.0)) if (health_url or rsc_url or worker_health_fn) and not dry_run else None
