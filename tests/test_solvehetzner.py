@@ -495,7 +495,15 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert 'EASE_OWNER_ISSUER=https://auth.dev.ease-ai.de' in core_env2 and 'EASE_OWNER_SUBJECT=test-owner-subject' in core_env2 and 'EASE_SURFACE=core' in core_env2
     assert 'EASE_SITES_CNAME=sites.dev.ease-ai.de' in core_env2 and 'EASE_SITES_IP=2.31.213.161' in core_env2
     caddy_txt = (app_d / 'Caddyfile').read_text()
-    assert 'mode verify_if_given' in caddy_txt and 'pem_file /etc/caddy/admin-ca.pem' in caddy_txt and '{tls_client_subject}' in caddy_txt
+    core_blk = caddy_txt.split('core.dev.ease-ai.de {')[1].split('\n\n')[0]
+    admin_blk = caddy_txt.split('admin.dev.ease-ai.de {')[1].split('\n\n')[0]
+    assert 'client_auth' not in core_blk and 'respond @admin_blocked 404' in core_blk
+    assert 'mode require_and_verify' in admin_blk and 'pem_file /etc/caddy/admin-ca.pem' in admin_blk and 'X-Robots-Tag' in admin_blk
+    assert 'path / /admin /admin/* /login /auth/callback /logout /ease-assets/* /favicon.ico' in admin_blk and 'respond 404' in admin_blk
+    assert 'EASE_ADMIN_URL=https://admin.dev.ease-ai.de' in core_env and 'EASE_ADMIN_URL=https://admin.dev.ease-ai.de' in core_env2
+    prepare_remote_bootstrap(ws, tmp_path / 'bundle-no-mtls', env='dev', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk', admin_mtls=False)
+    assert 'admin.dev.ease-ai.de' not in (tmp_path / 'bundle-no-mtls' / 'app' / 'Caddyfile').read_text()
+    assert 'EASE_ADMIN_URL' not in (tmp_path / 'bundle-no-mtls' / 'app' / 'secrets' / 'dev' / 'core.env').read_text()
     assert './certs/admin-ca.pem:/etc/caddy/admin-ca.pem:ro' in yaml.safe_load((app_d / 'compose.yaml').read_text())['services']['caddy']['volumes']
     from solvehetzner.local_stack import ensure_admin_mtls
     mtls = ensure_admin_mtls(tmp_path / 'admin-mtls', env='dev', client_cn='admin@ease-ai.de', p12_password='pw')
@@ -515,6 +523,7 @@ def test_pypi_proxy_and_remote_bootstrap(tmp_path):
     assert 'ZITADEL_FIRSTINSTANCE_LOGINCLIENTPATPATH=/zitadel-init/login-client.pat' in (app_d / 'secrets' / 'dev' / 'zitadel.env').read_text()
     assert 'ensure_login_client_pat' in (app_d / 'bootstrap_zitadel.py').read_text()
     assert 'ensure_smtp' in (app_d / 'bootstrap_zitadel.py').read_text() and '/admin/v1/smtp' in (app_d / 'bootstrap_zitadel.py').read_text()
+    assert '://admin.' in (app_d / 'bootstrap_zitadel.py').read_text() and '/oidc_config' in (app_d / 'bootstrap_zitadel.py').read_text()
     assert 'steuer_privacy:' in (app_d / 'secrets' / 'dev' / 'steuer-worker-encrypted-documents.env').read_text()
     prod_out = prepare_remote_bootstrap(ws, tmp_path / 'bundle-prod', env='prod', pypi_hash='$2a$14$hash', s3_access_key='ak', s3_secret_key='sk')
     prod_st = (tmp_path / 'bundle-prod' / 'app' / 'secrets' / 'prod' / 'steuer.env').read_text()
@@ -1355,7 +1364,7 @@ async def test_dev_prod_env_profiles_access_gate_and_low_footprint(tmp_path):
     dev_cf = render_stack(ws, env='dev')['caddyfile']
     assert 'header X-Robots-Tag "noindex, nofollow, noarchive"' in dev_cf
     assert 'uri /internal/caddy/dev-gate' in dev_cf and 'forward_auth @dev_gate http://core:8000' in dev_cf
-    assert '/v1/* /admin /admin/*' in dev_cf
+    assert '/v1/*' in dev_cf and '/v1/* /admin' not in dev_cf and 'respond @admin_blocked 404' in dev_cf
     from solvehetzner.ops import _dev_gate_block
     assert '/api/v2/ready' in _dev_gate_block(False, '/api/v2/ready') and '/health/ready' not in _dev_gate_block(False, '/health/ready')
     assert 'ease-ai.de, www.ease-ai.de {' not in dev_cf

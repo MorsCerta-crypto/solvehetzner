@@ -389,10 +389,11 @@ def _local_backing_services(ws:Path, env_dir:str, wh_url:str, auth_host:str, cor
 
 # %% #46267201
 _ADMIN_CA_CADDY_PATH = '/etc/caddy/admin-ca.pem'
+_ADMIN_ALLOWED_PATHS = '/ /admin /admin/* /login /auth/callback /logout /ease-assets/* /favicon.ico'
 _DEV_GATE_BYPASS = '/health /health/* /robots.txt /login /auth/callback /logout /dev-gate /dev-gate/* /webhooks/stripe /metrics'
 
 def _dev_gate_block(is_core:bool, health_path:str='')->str:
-    extra = ' /v1/* /admin /admin/*' if is_core else ''
+    extra = ' /v1/*' if is_core else ''
     if health_path and not health_path.startswith('/health') and health_path not in _DEV_GATE_BYPASS.split(): extra += f' {health_path}'
     return f'  @dev_gate {{\n    not path {_DEV_GATE_BYPASS}{extra}\n  }}\n  forward_auth @dev_gate http://core:8000 {{\n    uri /internal/caddy/dev-gate\n    header_up Host core:8000\n  }}\n'
 
@@ -414,9 +415,13 @@ def _render_caddyfile(env:str, auth_host:str, pypi_host:str, product_routes:list
     for host, pid, port, *rest in product_routes:
         dev_gate = _dev_gate_block(pid == 'core', rest[0] if rest else '') if is_dev else ''
         if pid == 'core' and admin_mtls:
-            mtls_tls = f'  tls{" /certs/leaf.pem /certs/leaf.key" if is_local else ""} {{\n    client_auth {{\n      mode verify_if_given\n      trust_pool file {{\n        pem_file {_ADMIN_CA_CADDY_PATH}\n      }}\n    }}\n  }}\n'
-            gate = '  @admin_unauth {\n    path /admin /admin/*\n    not expression `{tls_client_subject} != null && {tls_client_subject} != ""`\n  }\n  respond @admin_unauth 404\n'
-            blocks.append(f'{host} {{\n{mtls_tls}{robots_line}{gate}{dev_gate}  respond /metrics 404\n  reverse_proxy {pid}:{port}\n}}')
+            admin_block = '  @admin_blocked {\n    path /admin /admin/*\n  }\n  respond @admin_blocked 404\n'
+            blocks.append(f'{host} {{\n{tls_line}{robots_line}{admin_block}{dev_gate}  respond /metrics 404\n  reverse_proxy {pid}:{port}\n}}')
+            admin_host = _env_host(f'admin.{domain}', env)
+            mtls_tls = f'  tls{" /certs/leaf.pem /certs/leaf.key" if is_local else ""} {{\n    client_auth {{\n      mode require_and_verify\n      trust_pool file {{\n        pem_file {_ADMIN_CA_CADDY_PATH}\n      }}\n    }}\n  }}\n'
+            admin_robots = '  header X-Robots-Tag "noindex, nofollow, noarchive"\n'
+            admin_route = f'  @admin_allowed {{\n    path {_ADMIN_ALLOWED_PATHS}\n  }}\n  handle @admin_allowed {{\n    reverse_proxy {pid}:{port}\n  }}\n  handle {{\n    respond 404\n  }}\n'
+            blocks.append(f'{admin_host} {{\n{mtls_tls}{admin_robots}{admin_route}}}')
         else:
             blocks.append(f'{host} {{\n{tls_line}{robots_line}{dev_gate}  respond /metrics 404\n  reverse_proxy {pid}:{port}\n}}')
             if is_dev and bind_apex_to_dev and pid == 'website' and host == f'dev.{domain}':
@@ -640,7 +645,9 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
         routes.append(route)
         if is_local: caddy_aliases.append(route[0])
     if is_local and 'kanzlei' in rendered: caddy_aliases.append(_env_host(f'sites.{domain}', env))
-    if is_local and has_core: caddy_aliases.append(_env_host(f'account.{domain}', env))
+    if is_local and has_core:
+        caddy_aliases.append(_env_host(f'account.{domain}', env))
+        if use_mtls: caddy_aliases.append(_env_host(f'admin.{domain}', env))
     caddyfile = _render_caddyfile(env, auth_host, pypi_host, routes, has_custom_domains, domain,
         admin_mtls=use_mtls, obs_ip=obs_ip, bind_apex_to_dev=bind_apex_to_dev)
     compose = dict(services=services, networks={'ease-internal': dict(driver='bridge')}, volumes=volumes)

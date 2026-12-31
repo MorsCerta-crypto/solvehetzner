@@ -430,11 +430,22 @@ def main():
     apps = {a['name']: a for a in (api(pat, 'POST', f'/management/v1/projects/{proj_id}/apps/_search', {}).get('result') or [])}
     for pid, meta in sorted((cfg.get('products') or {}).items()):
         app_url = meta['app_url'].rstrip('/')
+        extra_urls = [u.rstrip('/') for u in (meta.get('extra_urls') or []) if u]
+        if pid == 'core' and not extra_urls and '://core.' in app_url: extra_urls = [app_url.replace('://core.', '://admin.', 1)]
+        redirs, logout_redirs = [f'{u}/auth/callback' for u in (app_url, *extra_urls)], [f'{u}/' for u in (app_url, *extra_urls)]
         if pid in apps:
-            cid, csec = apps[pid].get('oidcConfig', {}).get('clientId', ''), None
+            ocfg = apps[pid].get('oidcConfig') or {}
+            cid, csec = ocfg.get('clientId', ''), None
+            cur_r, cur_l = list(ocfg.get('redirectUris') or []), list(ocfg.get('postLogoutRedirectUris') or [])
+            want_r = cur_r + [u for u in redirs if u not in cur_r]
+            want_l = cur_l + [u for u in logout_redirs if u not in cur_l]
+            if want_r != cur_r or want_l != cur_l:
+                ro = {'clientId', 'complianceProblems', 'version', 'noneCompliant'}
+                upd_cfg = {k: v for k, v in ocfg.items() if k not in ro} | {'redirectUris': want_r, 'postLogoutRedirectUris': want_l}
+                api(pat, 'PUT', f"/management/v1/projects/{proj_id}/apps/{apps[pid]['id']}/oidc_config", upd_cfg)
         else:
             res = api(pat, 'POST', f'/management/v1/projects/{proj_id}/apps/oidc', {
-                'name': pid, 'redirectUris': [f'{app_url}/auth/callback'], 'postLogoutRedirectUris': [f'{app_url}/'],
+                'name': pid, 'redirectUris': redirs, 'postLogoutRedirectUris': logout_redirs,
                 'responseTypes': ['OIDC_RESPONSE_TYPE_CODE'], 'grantTypes': ['OIDC_GRANT_TYPE_AUTHORIZATION_CODE'],
                 'appType': 'OIDC_APP_TYPE_WEB', 'authMethodType': 'OIDC_AUTH_METHOD_TYPE_BASIC',
                 'accessTokenType': 'OIDC_TOKEN_TYPE_JWT', 'idTokenRoleAssertion': True, 'idTokenUserinfoAssertion': True})
@@ -790,7 +801,7 @@ def _write_llm_relay_files(app_dir:Path, env_dir:Path, products:list[dict], cred
 # %% #38f0a71c
 def _write_core_env_files(env_dir:Path, common:dict, creds:dict, domain:str, is_local:bool,
     auth_url:str, core_url:str, rt_url:str, mig_url:str, *, owner_issuer:str='', owner_subject:str='', surface:str='',
-    sites_ip:str='', sites_cname:str=''):
+    sites_ip:str='', sites_cname:str='', admin_url:str=''):
     core_extra = dict(EASE_BASE_URL=core_url, EASE_DATABASE_URL=rt_url,
         EASE_ACCESS_SIGNING_KEY=creds['access_signing_key'], EASE_WRITER_PROBE_KEY=creds['writer_probe_key'],
         EASE_ZITADEL_BASE_URL=auth_url, EASE_OIDC_CLIENT_ID='pending-bootstrap', EASE_OIDC_CLIENT_SECRET='pending-bootstrap')
@@ -807,6 +818,7 @@ def _write_core_env_files(env_dir:Path, common:dict, creds:dict, domain:str, is_
     if surface: core_extra['EASE_SURFACE'] = surface
     if sites_cname: core_extra['EASE_SITES_CNAME'] = sites_cname
     if sites_ip: core_extra['EASE_SITES_IP'] = sites_ip
+    if admin_url: core_extra['EASE_ADMIN_URL'] = admin_url
     _write_env(env_dir / 'core.env', common | core_extra)
     _write_env(env_dir / 'core-migrate.env', dict(DATABASE_MIGRATION_URL=mig_url, EASE_DATABASE_URL=mig_url))
     _write_env(env_dir / 'core-worker.env', common | worker_extra)
@@ -814,7 +826,7 @@ def _write_core_env_files(env_dir:Path, common:dict, creds:dict, domain:str, is_
 # %% #52c2ace9
 def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:str, *, env:str='local',
     db_host:str='postgres', s3_ep:str=None, s3_access_key:str=None, s3_secret_key:str=None, owner_issuer:str='', owner_subject:str='', surface:str='',
-    sites_ip:str='', sites_cname:str=''):
+    sites_ip:str='', sites_cname:str='', admin_url:str=''):
     pid, roles, role_pws, is_local = p['id'], _product_roles(p), creds['role_passwords'], env == 'local'
     db_name = default_product_db(pid)
     auth_url, core_url = f"https://{_env_host(f'auth.{domain}', env)}", f"https://{_env_host(f'core.{domain}', env)}"
@@ -855,7 +867,7 @@ def _product_env_files(env_dir:Path, p:dict, creds:dict, domain:str, llm_mode:st
     mig_url = _pg_url(roles['migration_role'], role_pws[roles['migration_role']], db_name, host=db_host)
     if pid == 'core': return _write_core_env_files(env_dir, common, creds, domain, is_local, auth_url, core_url, rt_url, mig_url,
         owner_issuer=owner_issuer, owner_subject=owner_subject, surface=surface,
-        sites_ip=sites_ip or ('127.0.0.1' if is_local else ''), sites_cname=sites_cname or _env_host(f'sites.{domain}', env))
+        sites_ip=sites_ip or ('127.0.0.1' if is_local else ''), sites_cname=sites_cname or _env_host(f'sites.{domain}', env), admin_url=admin_url)
     web_env = common | dict(DATABASE_URL=rt_url, EASE_SERVICE_TOKEN=creds['service_tokens'][pid],
         OIDC_CLIENT_ID='pending-bootstrap', OIDC_CLIENT_SECRET='pending-bootstrap')
     if pid == 'website':
@@ -1126,8 +1138,10 @@ def prepare_remote_bootstrap(workspace:str|Path, out_dir:str|Path, *, env:str='d
         sdir.mkdir(exist_ok=True)
         (sdir / f'{name}.service').write_text(sched['service'])
         (sdir / f'{name}.timer').write_text(sched['timer'])
+    admin_url = f"https://{_env_host(f'admin.{domain}', env)}" if (True if admin_mtls is None else admin_mtls) else ''
     for p in products: _product_env_files(env_dir, p, creds, domain, 'live', env=env, db_host=db_host, s3_access_key=ak,
-        s3_secret_key=sk, owner_issuer=owner_issuer, owner_subject=owner_subject, surface=surface, sites_ip=sites_ip, sites_cname=sites_cname)
+        s3_secret_key=sk, owner_issuer=owner_issuer, owner_subject=owner_subject, surface=surface, sites_ip=sites_ip,
+        sites_cname=sites_cname, admin_url=admin_url)
     _write_db_bundle(db_dir, products, creds, env=env, db_host=db_host, ak=ak, sk=sk)
     return dict(env=env, out_dir=str(root), app_dir=str(app_dir), db_dir=str(db_dir), products=[p['id'] for p in products])
 
