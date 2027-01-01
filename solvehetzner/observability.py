@@ -447,6 +447,12 @@ def _matches_product(svc:str, product:str)->bool:
 def _docker_inspect_cmd(compose_dir:str)->str:
     return f'cd {shlex.quote(compose_dir)} && ids=$(docker compose ps -aq); if [ -n "$ids" ]; then docker inspect $ids; else echo "[]"; fi'
 
+# %% #d8c55e1e
+def _container_ok(c:dict)->bool:
+    if c.get('oom_killed'): return False
+    if c.get('state') == 'running': return c.get('health') in ('healthy', 'none')
+    return c.get('state') == 'exited' and c.get('exit_code') == 0 and c.get('restart_policy') == 'no'
+
 # %% #o0000033
 def container_status(
     *, env:str='dev', # Target environment (`dev`, `prod`, or `local`)
@@ -467,11 +473,12 @@ def container_status(
         svc = lbls.get('com.docker.compose.service') or c.get('Name', '').lstrip('/')
         if not _matches_product(svc, product): continue
         st = c.get('State') or {}
+        rp = ((c.get('HostConfig') or {}).get('RestartPolicy') or {}).get('Name') or 'no'
         hlth = (st.get('Health') or {}).get('Status') or ('none' if st.get('Status') == 'running' else st.get('Status', 'unknown'))
         rows.append(dict(service=svc, name=c.get('Name', '').lstrip('/'), state=st.get('Status', 'unknown'), health=hlth,
             restarts=int(c.get('RestartCount') or 0), exit_code=int(st.get('ExitCode') or 0), oom_killed=bool(st.get('OOMKilled', False)),
-            image=cfg.get('Image', ''), started_at=st.get('StartedAt', '')))
-    rows.sort(key=lambda r: (r['state'] == 'running' and r['health'] in ('healthy', 'none') and not r['oom_killed'], r['service']))
+            restart_policy=rp, image=cfg.get('Image', ''), started_at=st.get('StartedAt', '')))
+    rows.sort(key=lambda r: (_container_ok(r), r['service']))
     return ResultList(rows, cols=[('Service', 'service'), ('State', 'state'), ('Health', 'health'),
         ('Restarts', 'restarts'), ('Exit', 'exit_code'), ('OOM', 'oom_killed'), ('Image', 'image')],
         title=f'Containers ({normalize_env(env)}/{node})')
@@ -698,7 +705,7 @@ def triage(
     except Exception as e:
         warns.append(f'containers: {str(e)[:80]}')
         ctrs = ResultList()
-    unhealthy = [c for c in ctrs if c['state'] != 'running' or c['health'] not in ('healthy', 'none') or c['oom_killed']]
+    unhealthy = [c for c in ctrs if not _container_ok(c)]
     oom_cnt = sum(1 for c in ctrs if c['oom_killed'])
     restarts = sum(c['restarts'] for c in ctrs)
     err_info = recent_errors(env=senv, product=product, hours=hours, loki_url=loki_url, compose_dir=compose_dir,
