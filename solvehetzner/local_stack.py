@@ -1195,7 +1195,8 @@ def up_local_stack(workspace:str|Path='.', *, state_dir:str|Path=None, product_i
     info = prepare_local_stack(ws, state_dir=state_dir, product_ids=product_ids, llm_mode=llm_mode,
         wheelhouse_url=f'http://host.docker.internal:{wheelhouse_port}/simple/')
     comp = Path(info['compose_path'])
-    profiles = [p for p in sorted(product_ids or ()) if p != 'core']
+    profiles = [p for p in sorted(info['products']) if p != 'core']
+    if 'obs' in (product_ids or ()): profiles.append('obs')
     prof_args = [x for p in profiles for x in ('--profile', p)]
     steps = []
     def _run(cmd:list[str]):

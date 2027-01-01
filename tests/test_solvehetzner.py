@@ -379,6 +379,10 @@ def test_local_stack_prepare_hetzner_defaults_and_idempotency(tmp_path):
     cmds, up_s3 = [], _FakeS3()
     up = up_local_stack(ws, state_dir=sdir, product_ids={'steuer'}, build=True, dist_dir=dists, runner=cmds.append, s3_client=up_s3)
     assert up['profiles'] == ['steuer'] and len(cmds) == 7 and 'ease-local-steuer' in up_s3.buckets
+    assert up_local_stack(ws, state_dir=sdir, product_ids={'all'}, runner=[].append, s3_client=_FakeS3())['profiles'] == ['steuer']
+    assert up_local_stack(ws, state_dir=sdir, product_ids=None, runner=[].append, s3_client=_FakeS3())['profiles'] == ['steuer']
+    assert up_local_stack(ws, state_dir=sdir, product_ids={'core'}, runner=[].append, s3_client=_FakeS3())['profiles'] == []
+    assert up_local_stack(ws, state_dir=sdir, product_ids={'steuer', 'obs'}, runner=[].append, s3_client=_FakeS3())['profiles'] == ['steuer', 'obs']
 
     (sdir / 'env' / 'steuer.env').write_text((sdir / 'env' / 'steuer.env').read_text().replace('pending-bootstrap', 'real-oidc-val'))
     lcfg_mut = json.loads((sdir / 'live-config.json').read_text())

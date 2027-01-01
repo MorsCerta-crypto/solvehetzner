@@ -283,12 +283,12 @@ def _uses_legal_graph(data:dict)->bool:
 # %% #6985c361
 def discover_products(workspace:str|Path, *, product_ids:set[str]=None, include_stopped:bool=False, always_include_core:bool=False)->list[dict]:
     "Discover deployable products from */ease/product.yaml manifests in a workspace."
-    ws, items = Path(workspace), []
+    ws, items, pids = Path(workspace), [], (None if (not product_ids or 'all' in product_ids) else set(product_ids))
     for mf in sorted(ws.glob('*/ease/product.yaml')):
         data = yaml.safe_load(mf.read_text()) or {}
         pid, web, db = data.get('id'), data.get('web') or {}, data.get('database') or {}
         if not pid: continue
-        if product_ids and pid not in product_ids and not (always_include_core and pid == 'core'): continue
+        if pids and pid not in pids and not (always_include_core and pid == 'core'): continue
         if not include_stopped and data.get('lifecycle', {}).get('runtime') == 'stopped': continue
         repo_dir = mf.parent.parent
         items.append(dict(id=pid, name=data.get('name', pid), kind=data.get('kind', 'product'), repo_dir=repo_dir, manifest_path=mf,
@@ -647,7 +647,8 @@ def render_stack(workspace:str|Path, *, env:str='dev', registry:str='ghcr.io/mor
     image_overrides:dict=None, obs_ip:str='10.24.0.250', bind_apex_to_dev:bool=False)->dict:
     "Render Docker Compose, Caddyfile, and Grafana Alloy config from */ease/product.yaml for Hetzner or local Compose-Run."
     ws, is_local = Path(workspace), env == 'local'
-    if include_stopped is None: include_stopped = (env != 'prod') or bool(product_ids)
+    pids = None if (not product_ids or 'all' in product_ids) else set(product_ids)
+    if include_stopped is None: include_stopped = (env != 'prod') or bool(pids)
     wh_url, env_dir = wheelhouse_url or _DEFAULT_WHEELHOUSE_URL, './env' if is_local else f'./secrets/{env}'
     auth_host = _env_host(f'auth.{domain}', env)
     products = discover_products(ws, product_ids=product_ids, include_stopped=include_stopped, always_include_core=is_local)
