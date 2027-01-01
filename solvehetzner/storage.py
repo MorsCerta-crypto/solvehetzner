@@ -134,42 +134,83 @@ def _existing_sha256(s3, bucket:str, key:str)->str|None:
     body = (s3.get_object(Bucket=bucket, Key=key) or {}).get('Body')
     return hashlib.sha256(body.read()).hexdigest() if body is not None else None
 
+# %% #4643bf68
+def _s3_err(exc)->tuple[str, int]:
+    r = getattr(exc, 'response', None) or {}
+    return str((r.get('Error') or {}).get('Code', '')), int((r.get('ResponseMetadata') or {}).get('HTTPStatusCode', 0) or 0)
+
+def _list_pkgs(s3, bucket:str, pref:str, pkg:str=None)->dict:
+    pkgs = {}
+    for obj in _list_objects(s3, bucket, f'{pref}/{pkg}/' if pkg else f'{pref}/'):
+        parts = obj['Key'].split('/')
+        if len(parts) >= 3 and parts[-1].endswith('.whl'): pkgs.setdefault(parts[-2], set()).add(parts[-1])
+    return pkgs
+
+def _put_index(s3, bucket:str, key:str, render_fn, *, retries:int=6, delay:float=0.1):
+    for attempt in range(retries):
+        exists, etag = True, None
+        try: etag = (s3.head_object(Bucket=bucket, Key=key) or {}).get('ETag')
+        except KeyError: exists = False
+        except Exception as e:
+            code, status = _s3_err(e)
+            if code in ('404', 'NoSuchKey', 'NotFound') or status == 404: exists = False
+            else: raise
+        body, res = render_fn()
+        cond = {'IfMatch': etag} if etag else ({'IfNoneMatch': '*'} if not exists else {})
+        try:
+            s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType='text/html; charset=utf-8', **cond)
+            return res
+        except Exception as e:
+            code, status = _s3_err(e)
+            if cond and (code == 'NotImplemented' or status == 501):
+                s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType='text/html; charset=utf-8')
+                return res
+            if cond and (code in ('PreconditionFailed', 'ConditionalRequestConflict') or status in (409, 412)):
+                if attempt + 1 >= retries: raise
+                time.sleep(delay * (attempt + 1))
+                continue
+            raise
+
 # %% #c780161b
 def publish_wheel(dist_dir:str|Path, bucket:str, *, region:str='fsn1', endpoint_url:str=None, prefix:str='simple', s3_client=None)->dict:
     "Upload .whl files from dist_dir to Hetzner S3 and regenerate deterministic PEP-503 simple HTML indexes."
     s3 = s3_client or globals()['s3_client'](region, endpoint_url=endpoint_url)
     pref, wheels = prefix.strip('/'), sorted(Path(dist_dir).glob('*.whl'))
     if not wheels: raise FileNotFoundError(f'No .whl files found in {dist_dir}')
-    pkgs, touched = {}, set()
-    for obj in _list_objects(s3, bucket, f'{pref}/'):
-        parts = obj['Key'].split('/')
-        if len(parts) >= 3 and parts[-1].endswith('.whl'): pkgs.setdefault(parts[-2], {}).setdefault(parts[-1], None)
+    existing, touched, known = _list_pkgs(s3, bucket, pref), set(), {}
     pending, skipped = [], []
     for whl in wheels:
         raw = whl.read_bytes()
         sha, pkg = hashlib.sha256(raw).hexdigest(), normalize_pkg(whl.name.split('-', 1)[0])
         key = f'{pref}/{pkg}/{whl.name}'
-        if whl.name in pkgs.get(pkg, {}):
+        if whl.name in existing.get(pkg, ()):
             remote = _existing_sha256(s3, bucket, key)
             if remote != sha:
                 raise ValueError(f'Refusing to overwrite existing wheel {key} (remote sha256={remote or "unknown"}, local={sha})')
-            pkgs[pkg][whl.name] = sha
+            known[(pkg, whl.name)] = sha
             touched.add(pkg)
             skipped.append(dict(package=pkg, filename=whl.name, key=key, sha256=sha))
         else: pending.append((pkg, whl.name, key, raw, sha))
     uploaded = []
     for pkg, fn, key, raw, sha in pending:
         s3.put_object(Bucket=bucket, Key=key, Body=raw, ContentType='application/octet-stream', Metadata={'sha256': sha})
-        pkgs.setdefault(pkg, {})[fn] = sha
+        known[(pkg, fn)] = sha
         touched.add(pkg)
         uploaded.append(dict(package=pkg, filename=fn, key=key, sha256=sha))
-    for pkg in sorted(touched):
-        files = {fn: sha or _head_sha256(s3, bucket, f'{pref}/{pkg}/{fn}') for fn, sha in pkgs[pkg].items()}
-        links = '\n'.join(f'  <a href="{html.escape(fn)}{f"#sha256={sha}" if sha else ""}">{html.escape(fn)}</a><br>' for fn, sha in sorted(files.items()))
-        s3.put_object(Bucket=bucket, Key=f'{pref}/{pkg}/index.html', Body=f'<!doctype html><html><body>\n{links}\n</body></html>\n'.encode(), ContentType='text/html; charset=utf-8')
-    root_links = '\n'.join(f'  <a href="{html.escape(p)}/">{html.escape(p)}</a><br>' for p in sorted(pkgs))
-    s3.put_object(Bucket=bucket, Key=f'{pref}/index.html', Body=f'<!doctype html><html><body>\n{root_links}\n</body></html>\n'.encode(), ContentType='text/html; charset=utf-8')
-    return dict(bucket=bucket, region=region, prefix=pref, uploaded=uploaded, skipped=skipped, packages=sorted(pkgs))
+    def _sha(pkg, fn):
+        if (pkg, fn) not in known: known[(pkg, fn)] = _head_sha256(s3, bucket, f'{pref}/{pkg}/{fn}')
+        return known[(pkg, fn)]
+    def _render_pkg(pkg):
+        fns = sorted(_list_pkgs(s3, bucket, pref, pkg).get(pkg, set()) | {fn for p, fn in known if p == pkg})
+        links = '\n'.join(f'  <a href="{html.escape(fn)}{f"#sha256={s}" if (s := _sha(pkg, fn)) else ""}">{html.escape(fn)}</a><br>' for fn in fns)
+        return f'<!doctype html><html><body>\n{links}\n</body></html>\n'.encode(), fns
+    def _render_root():
+        all_pkgs = sorted(set(_list_pkgs(s3, bucket, pref)) | touched)
+        root_links = '\n'.join(f'  <a href="{html.escape(p)}/">{html.escape(p)}</a><br>' for p in all_pkgs)
+        return f'<!doctype html><html><body>\n{root_links}\n</body></html>\n'.encode(), all_pkgs
+    for pkg in sorted(touched): _put_index(s3, bucket, f'{pref}/{pkg}/index.html', lambda p=pkg: _render_pkg(p))
+    all_pkgs = _put_index(s3, bucket, f'{pref}/index.html', _render_root)
+    return dict(bucket=bucket, region=region, prefix=pref, uploaded=uploaded, skipped=skipped, packages=all_pkgs)
 
 # %% #4b94fec3
 async def list_buckets(api, *, region:str='fsn1', endpoint_url:str=None, s3_client=None)->ResultList:

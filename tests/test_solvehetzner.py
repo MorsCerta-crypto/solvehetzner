@@ -187,6 +187,47 @@ def test_storage_bucket_worm_usage_and_publish_wheel(tmp_path):
     usage = bucket_usage('ease-pypi', s3_client=s3)
     assert usage['objects'] >= 3 and usage['bytes'] > 0
 
+def test_publish_wheel_concurrent_index_retry(tmp_path):
+    import hashlib
+    class _CasS3(_FakeS3):
+        def __init__(self, not_impl=False):
+            super().__init__()
+            self.not_impl, self.raced = not_impl, set()
+        def _etag(self, key): return f'"{hashlib.md5(self.objs[key]).hexdigest()}"'
+        def head_object(self, Bucket, Key):
+            if Key not in self.objs: raise KeyError(Key)
+            return dict(Metadata=self.meta.get(Key, {}), ETag=self._etag(Key))
+        def put_object(self, Bucket, Key, Body, Metadata=None, IfMatch=None, IfNoneMatch=None, **kw):
+            if (IfMatch or IfNoneMatch) and self.not_impl:
+                err = RuntimeError('NotImplemented')
+                err.response = {'Error': {'Code': 'NotImplemented'}, 'ResponseMetadata': {'HTTPStatusCode': 501}}
+                raise err
+            if Key == 'simple/ease-sdk/index.html' and Key not in self.raced:
+                self.raced.add(Key)
+                super().put_object(Bucket, 'simple/ease-sdk/ease_sdk-0.9.1-py3-none-any.whl', b'peer', Metadata={'sha256': 'c' * 64})
+                super().put_object(Bucket, Key, b'peer-pkg-idx')
+            elif Key == 'simple/index.html' and Key not in self.raced:
+                self.raced.add(Key)
+                super().put_object(Bucket, 'simple/ease-ui/ease_ui-0.1.0-py3-none-any.whl', b'peer-ui', Metadata={'sha256': 'd' * 64})
+                super().put_object(Bucket, Key, b'peer-root-idx')
+            cur = self.objs.get(Key)
+            if (IfNoneMatch == '*' and cur is not None) or (IfMatch is not None and (cur is None or self._etag(Key) != IfMatch)):
+                err = RuntimeError('PreconditionFailed')
+                err.response = {'Error': {'Code': 'PreconditionFailed'}, 'ResponseMetadata': {'HTTPStatusCode': 412}}
+                raise err
+            super().put_object(Bucket, Key, Body, Metadata=Metadata, **kw)
+
+    (tmp_path / 'ease_sdk-0.9.0-py3-none-any.whl').write_bytes(b'local-whl')
+    s3 = _CasS3()
+    res = publish_wheel(tmp_path, 'ease-pypi', s3_client=s3)
+    pkg_idx = s3.objs['simple/ease-sdk/index.html'].decode()
+    root_idx = s3.objs['simple/index.html'].decode()
+    assert 'ease_sdk-0.9.0-py3-none-any.whl' in pkg_idx and 'ease_sdk-0.9.1-py3-none-any.whl' in pkg_idx
+    assert 'ease-sdk/' in root_idx and 'ease-ui/' in root_idx and res['packages'] == ['ease-sdk', 'ease-ui']
+    s3_501 = _CasS3(not_impl=True)
+    assert publish_wheel(tmp_path, 'ease-pypi', s3_client=s3_501)['packages'] == ['ease-sdk']
+
+
 def test_ops_render_stack_deploy_and_worm_restore(tmp_path):
     ws = tmp_path / 'ws'
     (ws / 'legal-doc' / 'ease').mkdir(parents=True)
