@@ -34,7 +34,7 @@ _SAFE_IPS = frozenset({'127.0.0.1', '0.0.0.0', '::1'})
 # %% #cbbf188d
 def _luhn_ok(val:str)->bool:
     digits = [int(c) for c in val if c.isdigit()]
-    if not (13 <= len(digits) <= 19): return False
+    if not (13 <= len(digits) <= 19) or digits[0] not in (2, 3, 4, 5, 6): return False
     return sum((d * 2 - 9 if d * 2 > 9 else d * 2) if i % 2 else d for i, d in enumerate(reversed(digits))) % 10 == 0
 
 # %% #b601ef53

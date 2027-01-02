@@ -363,9 +363,10 @@ def loki_query(
     params = dict(query=q, start=str(int((end - timedelta(hours=hours)).timestamp() * 1e9)),
         end=str(int(end.timestamp() * 1e9)), limit=limit)
     with _with_obs_url('loki', url=loki_url, env=env, open_ssh=open_ssh, **kwargs) as base:
-        data = _obs_get(f'{base}/loki/api/v1/query_range', params=params, http_client=http_client, redactor=red)
+        data = _obs_get(f'{base}/loki/api/v1/query_range', params=params, http_client=http_client)
     rows = [dict(timestamp=datetime.fromtimestamp(int(ts) / 1e9, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-        service=(s.get('stream') or {}).get('service') or (s.get('stream') or {}).get('product', ''), message=line)
+        service=red.scrub((s.get('stream') or {}).get('service') or (s.get('stream') or {}).get('product', '')),
+        message=red.scrub(line))
         for s in (data.get('data') or {}).get('result') or [] for ts, line in s.get('values') or []]
     return ResultList(rows[:limit], cols=[('Time', 'timestamp'), ('Service', 'service'), ('Message', 'message')],
         title=title or f'Loki Logs ({normalize_env(env)})', redacted=red.count)
