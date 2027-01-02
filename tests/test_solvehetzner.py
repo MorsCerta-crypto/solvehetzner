@@ -190,9 +190,9 @@ def test_storage_bucket_worm_usage_and_publish_wheel(tmp_path):
 def test_publish_wheel_concurrent_index_retry(tmp_path):
     import hashlib
     class _CasS3(_FakeS3):
-        def __init__(self, not_impl=False):
+        def __init__(self, not_impl=False, reject_if_match=False):
             super().__init__()
-            self.not_impl, self.raced = not_impl, set()
+            self.not_impl, self.reject_if_match, self.raced = not_impl, reject_if_match, set()
         def _etag(self, key): return f'"{hashlib.md5(self.objs[key]).hexdigest()}"'
         def head_object(self, Bucket, Key):
             if Key not in self.objs: raise KeyError(Key)
@@ -201,6 +201,10 @@ def test_publish_wheel_concurrent_index_retry(tmp_path):
             if (IfMatch or IfNoneMatch) and self.not_impl:
                 err = RuntimeError('NotImplemented')
                 err.response = {'Error': {'Code': 'NotImplemented'}, 'ResponseMetadata': {'HTTPStatusCode': 501}}
+                raise err
+            if IfMatch is not None and self.reject_if_match:
+                err = RuntimeError('PreconditionFailed')
+                err.response = {'Error': {'Code': 'PreconditionFailed'}, 'ResponseMetadata': {'HTTPStatusCode': 412}}
                 raise err
             if Key == 'simple/ease-sdk/index.html' and Key not in self.raced:
                 self.raced.add(Key)
@@ -226,6 +230,12 @@ def test_publish_wheel_concurrent_index_retry(tmp_path):
     assert 'ease-sdk/' in root_idx and 'ease-ui/' in root_idx and res['packages'] == ['ease-sdk', 'ease-ui']
     s3_501 = _CasS3(not_impl=True)
     assert publish_wheel(tmp_path, 'ease-pypi', s3_client=s3_501)['packages'] == ['ease-sdk']
+    s3_hetzner = _CasS3(reject_if_match=True)
+    s3_hetzner.objs['simple/ease-sdk/index.html'] = b'old-pkg-idx'
+    s3_hetzner.objs['simple/index.html'] = b'old-root-idx'
+    s3_hetzner.raced.update({'simple/ease-sdk/index.html', 'simple/index.html'})
+    assert publish_wheel(tmp_path, 'ease-pypi', s3_client=s3_hetzner)['packages'] == ['ease-sdk']
+    assert 'ease_sdk-0.9.0-py3-none-any.whl' in s3_hetzner.objs['simple/ease-sdk/index.html'].decode()
 
 
 def test_ops_render_stack_deploy_and_worm_restore(tmp_path):

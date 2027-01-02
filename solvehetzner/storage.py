@@ -146,15 +146,18 @@ def _list_pkgs(s3, bucket:str, pref:str, pkg:str=None)->dict:
         if len(parts) >= 3 and parts[-1].endswith('.whl'): pkgs.setdefault(parts[-2], set()).add(parts[-1])
     return pkgs
 
+# %% #d7f89e19
+def _head_etag(s3, bucket:str, key:str)->tuple[bool, str|None]:
+    try: return True, (s3.head_object(Bucket=bucket, Key=key) or {}).get('ETag')
+    except KeyError: return False, None
+    except Exception as e:
+        code, status = _s3_err(e)
+        if code in ('404', 'NoSuchKey', 'NotFound') or status == 404: return False, None
+        raise
+
 def _put_index(s3, bucket:str, key:str, render_fn, *, retries:int=6, delay:float=0.1):
     for attempt in range(retries):
-        exists, etag = True, None
-        try: etag = (s3.head_object(Bucket=bucket, Key=key) or {}).get('ETag')
-        except KeyError: exists = False
-        except Exception as e:
-            code, status = _s3_err(e)
-            if code in ('404', 'NoSuchKey', 'NotFound') or status == 404: exists = False
-            else: raise
+        exists, etag = _head_etag(s3, bucket, key)
         body, res = render_fn()
         cond = {'IfMatch': etag} if etag else ({'IfNoneMatch': '*'} if not exists else {})
         try:
@@ -166,6 +169,9 @@ def _put_index(s3, bucket:str, key:str, render_fn, *, retries:int=6, delay:float
                 s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType='text/html; charset=utf-8')
                 return res
             if cond and (code in ('PreconditionFailed', 'ConditionalRequestConflict') or status in (409, 412)):
+                if etag and _head_etag(s3, bucket, key) == (True, etag):
+                    s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType='text/html; charset=utf-8')
+                    return res
                 if attempt + 1 >= retries: raise
                 time.sleep(delay * (attempt + 1))
                 continue
